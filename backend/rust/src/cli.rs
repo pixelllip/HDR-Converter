@@ -41,6 +41,10 @@ pub struct Cli {
     #[arg(long, default_value_t = 0.45)]
     pub rolloff: f64,
 
+    /// 图片全局亮度（尼特，SDR 白 y=1 的目标输出亮度，参考白~峰值）；只换算成旧 rolloff，不改核心曲线/锚点
+    #[arg(long)]
+    pub global_brightness: Option<f64>,
+
     /// 图片亮度曲线伽马 0.1..2（默认 1.0）：y^γ 后再走 B 曲线，只改亮度、不改色度；
     /// ICC（png/jpg-icc）与 Ultra HDR 增益图共用
     #[arg(long, default_value_t = 1.0)]
@@ -323,6 +327,7 @@ pub fn settings_from_cli(cli: &Cli) -> Settings {
         white_nits: cli.white_point,
         gamma: cli.gamma,
         rolloff: cli.rolloff.clamp(0.0, 1.0),
+        global_brightness_nits: cli.global_brightness.filter(|v| v.is_finite()),
         gain_scale: 1,
         output_gamut: Some(cli.output_gamut.clone()),
         image_gamma: cli.image_gamma.clamp(0.1, 2.0),

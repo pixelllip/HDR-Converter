@@ -101,15 +101,23 @@ declare namespace HdrIpc {
 
   /**
    * 图片转换设置 —— `views/image.html` `getCurrentSettings()` 的完整返回值。
-   * 7 个键全部必需、无 null/undefined。
+   * 图片页固定发 7 个键 + 亮度模式二选一：`rolloff`（亮度滚降模式）或 `globalBrightnessNits`（直接全局亮度模式）。
+   * 默认模式为「亮度滚降」(`rolloff=0.45`)；两模式共用同一后端原曲线，切换时按实际全局亮度互换。
    * 注意：页面**从不**发送 inputTransfer / inputPrimaries / primarySrgb / fineTuneBrightness
    * （那些字段 Rust 收，但只有视频链路用前两个）。RGB 通道已由「输出色域」取代。
    */
   interface ImageSettings {
     /** EV；= nitsToEv(peakNits, whiteNits) = log2(max(1,peakNits)/max(80,whiteNits))，未钳制（峰值/白点解耦后仍沿用该换算） */
     hdrIntensity: number
-    /** #rolloff，range 0–1 step 0.01；1=白点到峰值，0=白点不提亮。ICC 与 Ultra HDR 共用 */
-    rolloff: number
+    /** 亮度滚降模式发送的白点滚降系数 0–1（1=白点到峰值，0=白点不提亮）；与 globalBrightnessNits 二选一；视频链路仍用它 */
+    rolloff?: number
+    /**
+     * 直接全局亮度模式发送：#globalBrightness，单位尼特，范围 [参考白, 峰值]；旧 rolloff 比例的绝对亮度写法：
+     * G = 参考白 + (峰值 - 参考白) × rolloff，即 rolloff = (G - 参考白) / (峰值 - 参考白)。
+     * 后端只把它换算回原 rolloff 参数，核心 B 曲线、y_max 峰值锚定与局部高光算法不变。
+     * 与 `rolloff` 二选一；亮度滚降模式不发送本字段。
+     */
+    globalBrightnessNits?: number
     /** #gamma，range 0.1–2 step 0.01，默认 1；亮度域伽马（只改亮度不改色度），ICC 与 Ultra HDR 共用 */
     imageGamma: number
     /** 已解析：'auto' 不可能出现在这里 */
@@ -293,8 +301,9 @@ declare namespace HdrIpc {
     whiteNits: number
     peakNits: number
     /**
-     * 白点滚降系数 0–1（#videoRolloff，默认 0.45）：与图片侧共用同一亮度 B 曲线
+     * 白点滚降系数 0–1（#videoRolloff，默认 0.45）：沿用旧图片侧同一亮度 B 曲线
      * （中调抬升 + 白点 `1+(m-1)·rolloff` 滚降，m=峰值/白点）。1=白点到峰值，0=白点保持参考白。
+     * 注意：图片侧 2026-11 已改「全局亮度（尼特）」，视频侧暂仍用 rolloff。
      * `/video-frame` 帧重建与预览 `HdrPreviewMedia` 同参数（WYSIWYG）。
      */
     rolloff: number

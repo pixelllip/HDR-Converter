@@ -94,6 +94,9 @@ struct JsonSettings {
     peak_nits: Option<f64>,
     #[serde(default, rename = "rolloff")]
     rolloff: Option<f64>,
+    /// 图片页「全局亮度」（尼特，SDR 白 y=1 目标输出亮度）：给出时只换算成旧 rolloff 参数；视频不使用
+    #[serde(default, rename = "globalBrightnessNits")]
+    global_brightness_nits: Option<f64>,
     #[serde(default, rename = "imageGamma")]
     image_gamma: Option<f64>,
     #[serde(default, rename = "gainScale")]
@@ -128,6 +131,7 @@ impl JsonSettings {
             white_nits: self.white_nits.unwrap_or(203.0),
             gamma: self.gamma.unwrap_or(0.9),
             rolloff: self.rolloff.unwrap_or(0.45).clamp(0.0, 1.0),
+            global_brightness_nits: self.global_brightness_nits.filter(|v| v.is_finite()),
             image_gamma: self.image_gamma.unwrap_or(1.0).clamp(0.1, 2.0),
             gain_scale: match self.gain_scale.unwrap_or(1) {
                 2 => 2,

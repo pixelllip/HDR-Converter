@@ -325,6 +325,12 @@ pub fn apply_hdr_rec2020_pq(img: &ImageData, settings: &Settings) -> Result<Imag
         })
         .reduce(|| 0.0f64, f64::max);
     let tone_m = crate::ultra_hdr::tone_exposure(exposure, y_max);
+    // 2026-11：图片页「全局亮度（尼特）」只把旧 rolloff 参数改成绝对尼特输入：
+    // r = (G-参考白)/(峰值-参考白)；m 仍按原来的 y_max 峰值锚定，核心 B 曲线不变。
+    let curve_rolloff = match settings.global_brightness() {
+        Some(g) => crate::ultra_hdr::global_brightness_rolloff(g, settings.white_nits, settings.peak_nits),
+        None => rolloff,
+    };
 
     // Pass 3: 明度增益（ICC 与 Ultra HDR 共用 tone 曲线）→ 输出色域 → PQ（并行）
     let out: Vec<u8> = (0..total_pixels)
@@ -338,7 +344,8 @@ pub fn apply_hdr_rec2020_pq(img: &ImageData, settings: &Settings) -> Result<Imag
             // `.min(tone_m)` 与增益图侧 `g.min(m_eff)` 对齐：γ<1 时曲线会把中调顶过峰值，
             // 两侧都必须在峰值处钳住，否则 ICC 与 Ultra HDR 会分叉（实测 γ=0.8 差 ~1/4）。
             let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            let gain = crate::ultra_hdr::tone_gain(y, tone_m, rolloff, image_gamma).min(tone_m);
+            let gain =
+                crate::ultra_hdr::tone_gain(y, tone_m, curve_rolloff, image_gamma).min(tone_m);
             let mut r = (r * gain).max(0.0);
             let mut g = (g * gain).max(0.0);
             let mut b = (b * gain).max(0.0);

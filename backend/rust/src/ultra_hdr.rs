@@ -171,6 +171,22 @@ pub fn tone_exposure(exposure: f64, y_max: f64) -> f64 {
     }
 }
 
+/// 图片侧「全局亮度 G（尼特）」→ 旧 B 曲线的 `rolloff` 参数（**只换参数单位，不改算法**）。
+///
+/// 旧参数 `r∈[0,1]` 的白点/全局亮度：`G = 参考白 + (峰值 − 参考白)·r`
+/// （等价 `m=峰值/参考白` 时 `tone_target(1,m,r)·参考白`）。
+/// 把界面上直接填的尼特 G 反解回旧 `rolloff`：`r = (G − 参考白)/(峰值 − 参考白)`。
+/// 返回后仍交给原 `tone_exposure` + `tone_gain` 曲线（m、y_max 锚定、局部高光均不变）。
+#[inline]
+pub fn global_brightness_rolloff(g_nits: f64, white_nits: f64, peak_nits: f64) -> f64 {
+    let white = white_nits.max(1e-6);
+    let peak = peak_nits.max(white);
+    if !(peak > white) {
+        return 0.0;
+    }
+    ((g_nits - white) / (peak - white)).clamp(0.0, 1.0)
+}
+
 fn morph_1d(src: &[f64], len: usize, r: usize, want_max: bool) -> Vec<f64> {
     let mut out = vec![0.0; len];
     for (i, o) in out.iter_mut().enumerate() {
@@ -263,6 +279,11 @@ pub fn compute_gain_map(
     // 峰值锚定：画面最亮点越亮，m 越大；低动态范围图直接用曝光。
     let y_max = y_low.iter().copied().fold(0.0f64, f64::max).max(1e-6);
     let m_eff = tone_exposure(exposure, y_max);
+    // 图片页「全局亮度（尼特）」只把旧 rolloff 参数换成尼特输入；m_eff 与局部高光算法不变。
+    let curve_rolloff = match settings.global_brightness() {
+        Some(g) => global_brightness_rolloff(g, settings.white_nits, settings.peak_nits),
+        None => settings.rolloff,
+    };
 
     let mut spec = rolloff_specular(&y_low, gm_w, gm_h);
     if let Some((idx, &peak)) = y_low
@@ -278,7 +299,7 @@ pub fn compute_gain_map(
         .iter()
         .enumerate()
         .map(|(i, &y)| {
-            let gt = tone_gain(y, m_eff, settings.rolloff, settings.image_gamma);
+            let gt = tone_gain(y, m_eff, curve_rolloff, settings.image_gamma);
             let g = (gt + (m_eff - gt) * spec[i]).min(m_eff).max(1.0);
             let t = (y * g).min(exposure);
             (t + offset) / (y + offset)

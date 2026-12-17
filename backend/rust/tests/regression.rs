@@ -1130,6 +1130,29 @@ fn gpu_cpu_parity() {
         ("srgb(无拓展)", Settings { output_gamut: Some("srgb".into()), ..Settings::default() }),
         ("expand=0", Settings { gamut_expand: 0.0, ..Settings::default() }),
         ("峰值1000", Settings { peak_nits: 1000.0, ..Settings::default() }),
+        (
+            "全局亮度225/峰值1000",
+            Settings {
+                peak_nits: 1000.0,
+                global_brightness_nits: Some(225.0),
+                ..Settings::default()
+            },
+        ),
+        (
+            "全局亮度=峰值1000",
+            Settings {
+                peak_nits: 1000.0,
+                global_brightness_nits: Some(1000.0),
+                ..Settings::default()
+            },
+        ),
+        (
+            "全局亮度=参考白203",
+            Settings {
+                global_brightness_nits: Some(203.0),
+                ..Settings::default()
+            },
+        ),
     ];
     for (name, s) in &icc_cases {
         let cpu = convert::apply_hdr_rec2020_pq(&img, s).expect("CPU ICC 应成功");
@@ -1150,6 +1173,22 @@ fn gpu_cpu_parity() {
         ("image_gamma=0.8", Settings { image_gamma: 0.8, ..Settings::default() }),
         ("峰值1000", Settings { peak_nits: 1000.0, ..Settings::default() }),
         ("gain_scale=4", Settings { gain_scale: 4, ..Settings::default() }),
+        (
+            "全局亮度225/峰值1000",
+            Settings {
+                peak_nits: 1000.0,
+                global_brightness_nits: Some(225.0),
+                ..Settings::default()
+            },
+        ),
+        (
+            "全局亮度=峰值1000",
+            Settings {
+                peak_nits: 1000.0,
+                global_brightness_nits: Some(1000.0),
+                ..Settings::default()
+            },
+        ),
     ];
     for (name, s) in &gain_cases {
         let (cg, cm) = ultra_hdr::compute_gain_map(&img.pixels, w as usize, h as usize, s);
@@ -1309,6 +1348,116 @@ fn rolloff_is_shared_by_icc_path() {
     let (_g0, m0) = compute_gain_map(&rgba, 8, 8, &low);
     let (_g1, m1) = compute_gain_map(&rgba, 8, 8, &high);
     assert!(m1.max_content_boost > m0.max_content_boost);
+}
+
+/// 图片「全局亮度（尼特）」= 只把旧 rolloff 比例参数改成尼特输入，核心算法不变
+/// （ICC/PNG：m 仍按 y_max 峰值锚定，tone_target/tone_gain 不重写）。
+#[test]
+fn image_global_brightness_only_substitutes_rolloff_for_icc() {
+    use hdrconv::convert::{ImageData, apply_hdr_rec2020_pq};
+    use hdrconv::st2094_50::pq_eotf;
+    use hdrconv::ultra_hdr::global_brightness_rolloff;
+
+    let img = ImageData {
+        pixels: vec![128, 128, 128, 255, 255, 255, 255, 255],
+        width: 2,
+        height: 1,
+    };
+    let white = 203.0;
+    let peak = 1000.0;
+
+    for g in [203.0, 225.0, 500.0, 1000.0] {
+        // 新参数：globalBrightnessNits=G，故意给一个无关 rolloff，确认被完全替代
+        let mut new_s = Settings::default();
+        new_s.peak_nits = peak;
+        new_s.white_nits = white;
+        new_s.rolloff = 0.123;
+        new_s.global_brightness_nits = Some(g);
+        new_s.gamut_expand = 0.0;
+        new_s.output_gamut = Some("2020".into());
+        // 旧参数：同一算法，只把 rolloff 换成由 G 反解的等效值
+        let r_eff = global_brightness_rolloff(g, white, peak);
+        // 旧参数只是比例：r=(G-参考白)/(峰值-参考白)，默认/意图 225@峰值500 → r=0.07407
+        assert!((r_eff - (g - white) / (peak - white)).abs() < 1e-12);
+        let mut old_s = new_s.clone();
+        old_s.global_brightness_nits = None;
+        old_s.rolloff = r_eff;
+        let a = apply_hdr_rec2020_pq(&img, &new_s).unwrap();
+        let b = apply_hdr_rec2020_pq(&img, &old_s).unwrap();
+        assert_eq!(a.pixels, b.pixels, "G={g}: 新参数应逐字节等于旧 rolloff={r_eff}");
+        // 纯白像素（y_max=1 → m=峰值/参考白）落在旧曲线白端=G（8-bit PQ 量化误差内）
+        let white_nits = pq_eotf(a.pixels[4] as f64 / 255.0);
+        let tol = 3.0 + g * 0.025;
+        assert!(
+            (white_nits - g).abs() < tol,
+            "G={g}: 白端应≈G，实际 {white_nits:.1} nit（r_eff={r_eff:.4}）"
+        );
+    }
+    // 核心未改：同一中灰像素在 y_max 不同的图里仍按旧 y_max 锚定得到不同输出（不是按 G 重算 m）
+    let img_low = ImageData {
+        pixels: vec![128, 128, 128, 255, 200, 200, 200, 255],
+        width: 2,
+        height: 1,
+    };
+    let mut s = Settings::default();
+    s.peak_nits = 1000.0;
+    s.global_brightness_nits = Some(225.0);
+    s.gamut_expand = 0.0;
+    s.output_gamut = Some("2020".into());
+    let a = apply_hdr_rec2020_pq(&img, &s).unwrap();
+    let b = apply_hdr_rec2020_pq(&img_low, &s).unwrap();
+    assert_ne!(
+        &a.pixels[0..4],
+        &b.pixels[0..4],
+        "y_max 峰值锚定必须保留：同 G 下不同画面最亮点仍可有不同的中调抬升"
+    );
+    // 越界：Settings::global_brightness() 仍把 G 钳到 [参考白, 峰值]
+    let mut hi = Settings::default();
+    hi.peak_nits = 500.0;
+    hi.white_nits = 203.0;
+    hi.global_brightness_nits = Some(900.0);
+    assert_eq!(hi.global_brightness(), Some(500.0));
+    let mut lo = hi.clone();
+    lo.global_brightness_nits = Some(150.0);
+    assert_eq!(lo.global_brightness(), Some(203.0));
+}
+
+/// 图片「全局亮度（尼特）」= 只为旧 B 曲线换算 rolloff 参数（Ultra HDR：局部镜面高光算法不变）。
+#[test]
+fn image_global_brightness_only_substitutes_rolloff_for_ultra_hdr() {
+    use hdrconv::ultra_hdr::{compute_gain_map, global_brightness_rolloff};
+
+    let w = 32usize;
+    let h = 32usize;
+    let white = 203.0;
+    let peak = 1000.0;
+    // 亮暗混合图：含局部高光，走 top-hat 分支；y_max=1（纯白像素）。
+    let mut rgba = vec![0u8; w * h * 4];
+    for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        px[3] = 255;
+        if i % 7 != 0 {
+            px[0] = 200;
+            px[1] = 200;
+            px[2] = 200;
+        }
+    }
+    let ci = ((h / 2) * w + w / 2) * 4;
+    rgba[ci..ci + 3].fill(255);
+    for g in [203.0, 225.0, 500.0, 1000.0] {
+        let mut new_s = Settings::default();
+        new_s.peak_nits = peak;
+        new_s.white_nits = white;
+        new_s.rolloff = 0.123;
+        new_s.global_brightness_nits = Some(g);
+        let mut old_s = new_s.clone();
+        old_s.global_brightness_nits = None;
+        old_s.rolloff = global_brightness_rolloff(g, white, peak);
+        let (ga, ma) = compute_gain_map(&rgba, w, h, &new_s);
+        let (gb, mb) = compute_gain_map(&rgba, w, h, &old_s);
+        assert_eq!(ga, gb, "G={g}: 增益图字节应与旧 rolloff={} 完全一致", old_s.rolloff);
+        assert!((ma.max_content_boost - mb.max_content_boost).abs() < 1e-12);
+        assert!((ma.min_content_boost - mb.min_content_boost).abs() < 1e-12);
+    }
 }
 
 /// 图片 ICC 路径输出色域：同一张饱和红图，P3 与 BT.2020 的 PQ 码应不同。

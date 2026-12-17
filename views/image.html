@@ -84,7 +84,7 @@
 
           <!-- 亮度与色调 -->
           <div class="acc open">
-            <button class="acc-head"><span class="acc-title">亮度与色调<span class="acc-sub">峰值 · 滚降</span></span><svg
+            <button class="acc-head"><span class="acc-title">亮度与色调<span class="acc-sub">峰值 · 亮度模式</span></span><svg
                 class="ic">
                 <use href="#i-chevronRight" />
               </svg></button>
@@ -93,19 +93,34 @@
                 <label for="hdrIntensity">峰值亮度（尼特）</label>
                 <div class="range-row"><input id="hdrIntensity" type="range" min="400" max="1250" step="1" value="500"><input
                     id="hdrIntensityValue" type="number" min="400" max="1250" step="1" value="500" aria-label="峰值亮度数值"></div>
-                <div class="support">画面最亮点的目标亮度（与白点解耦），三种输出格式共用。</div>
+                <div class="support">画面最亮点的目标亮度（与白点解耦），三种输出格式共用。全局亮度只能在参考白~峰值之间填写。</div>
               </div>
               <div class="field">
                 <label for="gamma">伽马（中调明暗）</label>
                 <div class="range-row"><input id="gamma" type="range" min="0.1" max="2" step="0.01" value="1"><input
                     id="gammaValue" type="number" min="0.1" max="2" step="0.01" value="1.00" aria-label="伽马数值"></div>
-                <div class="support">1=不变；&lt;1 提亮中调、&gt;1 压暗中调。只改亮度不改色度；白点不动，高光端由下面的「白点滚降系数」控制。ICC 与 Ultra HDR 共用。</div>
+                <div class="support">1=不变；&lt;1 提亮中调、&gt;1 压暗中调。只改亮度不改色度；白端由下面的亮度模式控制。ICC 与 Ultra HDR 共用。</div>
               </div>
-              <div class="field">
+              <div class="field" id="brightnessModeField">
+                <label>亮度模式</label>
+                <div class="seg mode-switch" id="brightnessModeSeg" aria-label="亮度模式">
+                  <button type="button" class="seg-btn active" data-mode="rolloff">亮度滚降</button>
+                  <button type="button" class="seg-btn" data-mode="global">直接全局亮度</button>
+                </div>
+                <div class="support">「亮度滚降」按 0~1 比例给出白点位置（峰值变化时实际亮度按比例变化）；「直接全局亮度」直接填尼特（峰值变化时保持该亮度）。两种模式共用同一输出算法，切换时按当前实际亮度换算。</div>
+              </div>
+              <div class="field" id="rolloffField">
                 <label for="rolloff">白点滚降系数</label>
-                <div class="range-row"><input id="rolloff" type="range" min="0" max="1" step="0.01" value="0.45"><input
-                    id="rolloffValue" type="number" min="0" max="1" step="0.01" value="0.45" aria-label="白点滚降系数数值"></div>
-                <div class="support">1=白点完全提到峰值（无滚降），0=白点保持原亮度；中调仍按曲线抬升。ICC（HDR PNG / HDR JPEG）与 Ultra HDR 共用。</div>
+                <div class="range-row"><input id="rolloff" type="range" min="0" max="1" step="0.001" value="0.45"><input
+                    id="rolloffValue" type="number" min="0" max="1" step="0.001" value="0.450" aria-label="白点滚降系数数值"></div>
+                <div class="support">1=白点完全提到峰值（无滚降），0=白点保持参考白；中调仍按亮度 B 曲线抬升。ICC 与 Ultra HDR 共用。</div>
+                <div class="support"><b>实际全局亮度：<span id="rolloffActualBrightness">336.7</span> 尼特</b>（= 参考白 +（峰值 − 参考白）× 系数）</div>
+              </div>
+              <div class="field" id="globalBrightnessField" style="display:none">
+                <label for="globalBrightness">全局亮度（尼特）</label>
+                <div class="range-row"><input id="globalBrightness" type="range" min="203" max="500" step="1" value="225"><input
+                    id="globalBrightnessValue" type="number" min="203" max="500" step="1" value="225" aria-label="全局亮度数值"></div>
+                <div class="support"><b>直接填目标尼特（参考白~峰值）</b>，内部换算成原滚降系数：系数 =（全局亮度 − 参考白）/（峰值 − 参考白）。峰值/参考白变化时保持该尼特值（越界自动钳制）；ICC 与 Ultra HDR 共用，曲线算法不变。</div>
               </div>
             </div>
           </div>
@@ -151,7 +166,7 @@
               <div class="field">
                 <label for="whiteNits">白点（尼特，SDR 参考白）</label>
                 <input id="whiteNits" type="number" min="80" max="400" step="1" value="203">
-                <div class="support">白点=图片中 SDR 白色像素的绝对亮度（默认 203，基于 BT.2408 规范）；峰值亮度=目标上限。亮度增益=明度 B 曲线（中调抬升 + 白点按「滚降系数」滚降），HDR PNG / HDR JPEG(ICC) / Ultra HDR 共用峰值、白点与滚降。</div>
+                <div class="support">参考白=SDR 白的规范亮度（默认 203，BT.2408）；峰值亮度=目标上限。亮度与色调可选「亮度滚降」（比例，0~1，实际全局亮度随峰值变化）或「直接全局亮度」（尼特，参考白~峰值，保持绝对值）；两者都换算回同一原滚降系数。HDR PNG / HDR JPEG(ICC) / Ultra HDR 共用参考白、峰值、亮度模式与伽马。</div>
               </div>
             </div>
           </div>
@@ -309,8 +324,14 @@
     const batchOutputFolderEl = document.getElementById('batchOutputFolder')
     const hdrIntensityEl = document.getElementById('hdrIntensity')
     const hdrIntensityValueEl = document.getElementById('hdrIntensityValue')
+    const brightnessModeSeg = document.getElementById('brightnessModeSeg')
+    const rolloffField = document.getElementById('rolloffField')
+    const globalBrightnessField = document.getElementById('globalBrightnessField')
     const rolloffEl = document.getElementById('rolloff')
     const rolloffValueEl = document.getElementById('rolloffValue')
+    const rolloffActualBrightnessEl = document.getElementById('rolloffActualBrightness')
+    const globalBrightnessEl = document.getElementById('globalBrightness')
+    const globalBrightnessValueEl = document.getElementById('globalBrightnessValue')
     const gammaEl = document.getElementById('gamma')
     const gammaValueEl = document.getElementById('gammaValue')
     const outputGamutEl = document.getElementById('outputGamut')
@@ -329,6 +350,7 @@
 
     let currentInputPath = ''
     let currentOutputPath = ''
+    let brightnessMode = 'rolloff'   // 'rolloff'（亮度滚降，0~1）| 'global'（直接全局亮度，尼特）
     let previewTimer = null
     let previewGeneration = 0
     let singleConverting = false   // 单张转换进行中
@@ -393,6 +415,75 @@
     function evToNits(ev, whiteNits) { return Math.round((whiteNits || 203) * Math.pow(2, ev)) }
     function nitsToEv(nits, whiteNits) { return Math.log2(Math.max(1, nits) / Math.max(80, whiteNits || 203)) }
     function clampNits(nits, min, max) { return Math.max(min, Math.min(max, Math.round(nits))) }
+
+    // 亮度模式（共存）：
+    //   'rolloff' = 旧「白点滚降系数」0~1（固定比例，峰值/参考白变化时实际全局亮度随之变化）
+    //   'global'  = 直接填全局亮度 G（尼特，范围 [参考白, 峰值]，固定绝对值、越界钳制）
+    // 两者是同一个参数：G = 参考白 + (峰值-参考白)×rolloff；后端换算回原 rolloff，核心算法不变。
+    function peakNitsVal() {
+      return parseInt(hdrIntensityEl.value, 10) || evToNits(1.3, whiteNitsVal())
+    }
+    function rolloffVal() {
+      let r = parseFloat(rolloffEl.value)
+      if (!isFinite(r)) r = 0.45
+      return Math.max(0, Math.min(1, r))
+    }
+    function rolloffText(v) { return (Math.round(v * 1000) / 1000).toFixed(3) }
+    function actualGlobalBrightnessNits() {
+      const white = whiteNitsVal()
+      const peak = Math.max(white, peakNitsVal())
+      return white + (peak - white) * rolloffVal()
+    }
+    function updateRolloffReadout() {
+      const n = actualGlobalBrightnessNits()
+      rolloffActualBrightnessEl.textContent = (Math.round(n * 10) / 10).toFixed(1)
+    }
+    function applyBrightnessModeUI() {
+      brightnessModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mode === brightnessMode)
+      })
+      rolloffField.style.display = brightnessMode === 'rolloff' ? '' : 'none'
+      globalBrightnessField.style.display = brightnessMode === 'global' ? '' : 'none'
+    }
+    // 参考白/峰值/输出格式变化：更新当前模式的边界与显示（不把 rolloff 模式和全局模式互相换算）
+    function syncBrightnessControls() {
+      const min = whiteNitsVal()
+      const max = Math.max(min, peakNitsVal())
+      globalBrightnessEl.min = String(min)
+      globalBrightnessEl.max = String(max)
+      if (brightnessMode === 'global') {
+        let g = parseFloat(globalBrightnessEl.value)
+        if (!isFinite(g)) g = 225
+        g = Math.max(min, Math.min(max, Math.round(g)))
+        globalBrightnessEl.value = String(g)
+        globalBrightnessValueEl.value = String(g)
+      } else {
+        updateRolloffReadout()
+      }
+    }
+    // 切换模式：按当前实际全局亮度换算到另一参数（保持输出亮度连续）
+    function setBrightnessMode(mode) {
+      const next = (mode === 'global') ? 'global' : 'rolloff'
+      if (next === brightnessMode) return
+      const white = whiteNitsVal()
+      const peak = Math.max(white, peakNitsVal())
+      if (next === 'global') {
+        const g = Math.max(white, Math.min(peak, Math.round(actualGlobalBrightnessNits())))
+        globalBrightnessEl.value = String(g)
+        globalBrightnessValueEl.value = String(g)
+      } else {
+        let g = parseFloat(globalBrightnessEl.value)
+        if (!isFinite(g)) g = 225
+        g = Math.max(white, Math.min(peak, Math.round(g)))
+        const r = peak > white ? Math.max(0, Math.min(1, (g - white) / (peak - white))) : 0
+        rolloffEl.value = String(r)
+        rolloffValueEl.value = rolloffText(r)
+      }
+      brightnessMode = next
+      applyBrightnessModeUI()
+      syncBrightnessControls()
+      triggerPreview()
+    }
 
     // 刷新并展示转换方式（转换前调用；双行：主信息 + 设备细节）
     async function refreshBackendStatus(force) {
@@ -492,6 +583,8 @@
         hdrIntensityValueEl.value = String(defN)
         lastFormatForIntensity = fmt
       }
+      // 峰值可能随输出格式切换而变化 → 全局亮度范围与当前值随之钳制（不自动缩放）
+      syncBrightnessControls()
       updateHdrPaneTag()
       refreshConvertBtn()
       refreshModeSeg()
@@ -592,12 +685,10 @@
     // 读取当前滑块参数
     function getCurrentSettings() {
       const whiteNits = whiteNitsVal()
-      const peakNits = parseInt(hdrIntensityEl.value, 10) || evToNits(1.3, whiteNits)
-      return {
-        // 实际转换（png / jpg_icc / Ultra HDR jpg）用 EV；曝光=峰值/白点，由后端处理
+      const peakNits = peakNitsVal()
+      const s = {
+        // 旧字段保留（视频/旧调用方使用）；图片侧给出全局亮度时后端改为换算 rolloff
         hdrIntensity: nitsToEv(peakNits, whiteNits),
-        // 白点滚降系数（0..1）：ICC 与 Ultra HDR 共用
-        rolloff: parseFloat(rolloffEl.value),
         // 亮度域伽马（0.1..2，1=不变）：只改亮度曲线，ICC 与 Ultra HDR 共用
         imageGamma: parseFloat(gammaEl.value),
         outputFormat: getEffectiveOutputFormat(),
@@ -607,6 +698,16 @@
         whiteNits,
         peakNits
       }
+      // 两种模式二选一发送：
+      //   亮度滚降模式 → rolloff（0~1，原参数，按当前比例直接生效）
+      //   直接全局亮度模式 → globalBrightnessNits（尼特，后端换算回等效 rolloff）
+      if (brightnessMode === 'global') {
+        s.globalBrightnessNits = Math.max(whiteNits, Math.min(Math.max(whiteNits, peakNits),
+          Math.round(parseFloat(globalBrightnessEl.value) || 225)))
+      } else {
+        s.rolloff = rolloffVal()
+      }
+      return s
     }
 
     // HDR 预览失败占位（textContent 填充，避免后端错误文本被当作 HTML 注入）
@@ -1064,14 +1165,15 @@
 
     // 滑块 ↔ 数值输入框双向联动（可拖可输入；输入越界自动钳制到滑块范围）
     // 2026：预览延迟到「松手/回车/失焦」；输入中只让滑块跟随、**不回写输入框**（可多位数输入）
-    function bindSlider(id, valueId) {
+    function bindSlider(id, valueId, digits) {
       const el = document.getElementById(id)
       const out = document.getElementById(valueId)
-      const sync = () => { out.value = rangeValueText(el) }
+      const fmt = () => digits == null ? rangeValueText(el) : parseFloat(el.value).toFixed(digits)
+      const sync = () => { out.value = fmt() }
       const commit = () => {
         const v = clampRangeValue(el, out.value)
         el.value = v === null ? el.value : v
-        out.value = rangeValueText(el)
+        out.value = fmt()
         triggerPreview()
       }
       el.addEventListener('input', sync)              // 拖动中：只更新数值框
@@ -1082,12 +1184,21 @@
         el.value = v
       })
       out.addEventListener('change', commit)          // 回车/失焦：钳制+格式化+预览
-      out.value = rangeValueText(el)
+      out.value = fmt()
     }
-    // 白点滚降系数（0..1）：ICC 与 Ultra HDR 共用；松手/回车才生成预览
-    bindSlider('rolloff', 'rolloffValue')
+    // 亮度滚降（0.001 精度，0~1）：原参数；实际全局亮度（尼特）只读显示，随参考白/峰值实时更新
+    bindSlider('rolloff', 'rolloffValue', 3)
+    rolloffEl.addEventListener('input', updateRolloffReadout)
+    rolloffValueEl.addEventListener('input', updateRolloffReadout)
+    brightnessModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
+      b.addEventListener('click', () => setBrightnessMode(b.dataset.mode))
+    })
+    // 全局亮度（尼特，SDR 白的输出亮度）：ICC 与 Ultra HDR 共用；范围随参考白/峰值钳制
+    bindSlider('globalBrightness', 'globalBrightnessValue')
     // 伽马（0.1..2，中调明暗）：亮度域，ICC 与 Ultra HDR 共用；松手/回车才生成预览
     bindSlider('gamma', 'gammaValue')
+    applyBrightnessModeUI()
+    syncBrightnessControls()
 
     // 输出色域（ICC 路径）：切换后刷新格式提示并重生成预览
     outputGamutEl.addEventListener('change', () => {
@@ -1099,13 +1210,15 @@
     hdrIntensityEl.addEventListener('input', () => {
       hdrIntensityByFormat[getEffectiveOutputFormat()] = nitsToEv(parseFloat(hdrIntensityEl.value), whiteNitsVal())
       hdrIntensityValueEl.value = String(parseInt(hdrIntensityEl.value, 10))
+      syncBrightnessControls()
     })
-    hdrIntensityEl.addEventListener('change', () => { triggerPreview() })
+    hdrIntensityEl.addEventListener('change', () => { syncBrightnessControls(); triggerPreview() })
     hdrIntensityValueEl.addEventListener('input', () => {
       const v = clampRangeValue(hdrIntensityEl, hdrIntensityValueEl.value)
       if (v === null) return
       hdrIntensityEl.value = v
       hdrIntensityByFormat[getEffectiveOutputFormat()] = nitsToEv(parseFloat(hdrIntensityEl.value), whiteNitsVal())
+      syncBrightnessControls()
       // 不回写输入框：允许多位数输入
     })
     hdrIntensityValueEl.addEventListener('change', () => {
@@ -1113,6 +1226,7 @@
       if (v !== null) hdrIntensityEl.value = v
       hdrIntensityValueEl.value = rangeValueText(hdrIntensityEl)
       hdrIntensityByFormat[getEffectiveOutputFormat()] = nitsToEv(parseFloat(hdrIntensityEl.value), whiteNitsVal())
+      syncBrightnessControls()
       triggerPreview()
     })
 
@@ -1128,6 +1242,7 @@
       hdrIntensityEl.value = String(next)
       hdrIntensityValueEl.value = String(next)
       hdrIntensityByFormat[fmt] = nitsToEv(next, white)
+      syncBrightnessControls()
       triggerPreview()
     })
 

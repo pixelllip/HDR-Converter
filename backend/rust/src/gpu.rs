@@ -687,13 +687,23 @@ pub fn try_gpu_rec2020_pq(img: &ImageData, settings: &Settings) -> Option<Vec<u8
         None
     };
     let mut out = vec![0u8; img.pixels.len()];
+    // 图片页「全局亮度（尼特）」：只把 G 反解成旧 rolloff 参数传给原 `_v2` 内核，
+    // 内核不变（m 仍按 y_max 峰值锚定，全局/局部色调算法照旧）。
+    let mut curve_rolloff = settings.rolloff;
+    if let Some(global_nits) = settings.global_brightness() {
+        curve_rolloff = crate::ultra_hdr::global_brightness_rolloff(
+            global_nits,
+            settings.white_nits,
+            settings.peak_nits,
+        );
+    }
     let ok = g.apply_hdr_rec2020_pq_v2(
         &img.pixels,
         img.width,
         img.height,
         settings.peak_nits,
         settings.white_nits,
-        settings.rolloff,
+        curve_rolloff,
         settings.image_gamma,
         gamut_code,
         strength,
@@ -770,6 +780,16 @@ pub fn try_gpu_compute_gainmap(
         gm_w as usize,
         gm_h as usize,
     );
+    // 图片页「全局亮度（尼特）」：只把 G 反解成旧 rolloff 参数传给原 `_bcurve` 内核，
+    // 内核不变（m_eff 仍按 y_max 峰值锚定，top-hat 局部高光照旧）。
+    let mut curve_rolloff = settings.rolloff;
+    if let Some(global_nits) = settings.global_brightness() {
+        curve_rolloff = crate::ultra_hdr::global_brightness_rolloff(
+            global_nits,
+            settings.white_nits,
+            settings.peak_nits,
+        );
+    }
     let mut gm8 = vec![0u8; gm_w as usize * gm_h as usize];
     let mut minmax = [0.0f64; 2];
     if g.compute_gainmap_bcurve(
@@ -778,7 +798,7 @@ pub fn try_gpu_compute_gainmap(
         gm_h,
         settings.peak_nits,
         settings.white_nits,
-        settings.rolloff,
+        curve_rolloff,
         settings.image_gamma,
         &mut gm8,
         &mut minmax,

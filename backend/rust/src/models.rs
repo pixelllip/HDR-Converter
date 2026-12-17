@@ -85,8 +85,13 @@ pub struct Settings {
     pub white_nits: f64,
     /// 伽马。默认 0.9（仅 legacy 变换 / 视频逐帧路径；图片 ICC 与 Ultra HDR 走明度 B 曲线）。
     pub gamma: f64,
-    /// 白点滚降系数 0..1（1=白点到峰值，0=白点不提亮）；ICC 与 Ultra HDR 共用。
+    /// 白点滚降系数 0..1（1=白点到峰值，0=白点不提亮）：视频链路与旧图片调用方使用。
     pub rolloff: f64,
+    /// 图片页「全局亮度」（尼特）：SDR 白 `y=1` 的目标输出亮度（范围参考白~峰值）。
+    /// 只替换旧 `rolloff` 参数的来源（反解 `r_eff`），**不改核心 B 曲线与锚点**：
+    /// 全局增益仍由 `m = tone_exposure(峰值/白点, y_max)` 决定，Ultra HDR 局部镜面高光算法也不变。
+    /// Some 时代替旧 `rolloff`；None = 旧行为（直接使用 `rolloff`）。视频链路不使用本字段。
+    pub global_brightness_nits: Option<f64>,
     /// 图片亮度曲线伽马 0.1..2（默认 1.0）：`y^γ` 后再走 B 曲线，**只改亮度、不改色度**。
     /// 只作用于图片链路（ICC 路径 + Ultra HDR 增益图，两者共用同一曲线）。
     /// 与下面的 `gamma`（视频/legacy 的逐通道伽马）分开：那个会改饱和度，且 Ultra HDR
@@ -128,6 +133,7 @@ impl Default for Settings {
             white_nits: 203.0,
             gamma: 0.9,
             rolloff: 0.45,
+            global_brightness_nits: None,
             image_gamma: 1.0,
             gain_scale: 1,
             output_gamut: None,
@@ -158,6 +164,17 @@ impl Settings {
     /// EV = log2(峰值/白点)，用于视频 MaxCLL/NPL/PAM 峰值换算。
     pub fn ev(&self) -> f64 {
         (self.peak_nits / self.white_nits).log2()
+    }
+
+    /// 图片侧「全局亮度」目标 G（尼特），已钳制到 `[参考白, 峰值]`；None = 直接使用 `rolloff`。
+    pub fn global_brightness(&self) -> Option<f64> {
+        self.global_brightness_nits
+            .filter(|v| v.is_finite())
+            .map(|g| {
+                let white = self.white_nits.max(1e-6);
+                let peak = self.peak_nits.max(white);
+                g.clamp(white, peak)
+            })
     }
 
     /// 增益图实际 EV：显式 hdr_intensity 优先，否则峰值联动（2^EV = 峰值/白点）。

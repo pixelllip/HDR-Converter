@@ -28,7 +28,8 @@
   `tone_gain(y, m=峰值/白点, rolloff)`（中调抬升 + 白点滚降，2026-11 接入；**m 固定为曝光，
   不按帧内最亮点锚定**——逐帧锚定会随内容明暗呼吸/闪烁）→ RGB × 增益 → 逐通道伽马 →
   Rec.2020/PQ；视频产物以 HDR10 元数据（mdcv/clli）承载，**不内嵌 ICC**。
-  `rolloff`（0~1，默认 0.45）与图片侧同参：1=白点到峰值，0=白点保持参考白。
+  `rolloff`（0~1，默认 0.45）沿用旧图片侧同参：1=白点到峰值，0=白点保持参考白。
+  **注意（2026-11 后）图片页亮度参数有两种模式共存：「亮度滚降」（rolloff 0~1）与「直接全局亮度」（尼特）；后者换算回等效 rolloff，核心曲线与 y_max 锚定不变；视频侧仍直接用 rolloff。**
 - **2026 决策：「转换方式」参数已从前端移除**，固定 transform；随后彻底清理：旧 gainmap（逐帧增益图 / Ultra HDR 式）
   的 JS/Rust/CUDA/测试/文档代码全部删除（图片侧 Ultra HDR JPEG 增益图不受影响，仍保留）。
 
@@ -68,6 +69,34 @@
 - **注意**：旧测试脚本 `tests/verify_video_*.js` 多数仍走 `tests/backend_test_util.js`
   （Kotlin 存档后端 + `pamBase64` JSON 协议），与现行 Rust `respondBytes` 二进制协议不匹配，
   本次未改动这些历史脚本；新验证脚本直接用 `hdrconv serve` + 二进制响应。
+
+## 图片侧全局亮度（2026-11：亮度滚降 / 直接全局亮度 两模式共存）
+
+- **约束（用户明确）**：在本次会话前的算法基础上，**只把亮度滚降参数改成实际全局亮度（尼特）**，
+  **不得改核心算法**（`tone_target` / `tone_gain`、`m = tone_exposure(峰值/白点, y_max)` 的 y_max
+  峰值锚定、Ultra HDR top-hat 局部高光与增益图量化全部保持原样；先前一版把 m 改成 G/参考白
+  导致全局中调增益消失/只剩局部增益，已被否决并回退）。
+- **参数换算**（`Settings.global_brightness_nits=Some(G)`，UI 已钳制 `[white,peak]`）：
+  旧 `rolloff r` 的全局亮度 = `G = 参考白 + (峰值 − 参考白)·r`；
+  反向 `ultra_hdr::global_brightness_rolloff(g, white, peak) = (g − white)/(peak − white)`。
+  然后照旧传 `r_eff` 给 ICC 的 `convert.rs` 与 Ultra HDR 的 `compute_gain_map`；
+  `global_brightness_nits=None` 直接用 `settings.rolloff`（旧 API/视频链路）。
+- **两种 UI 模式（共存）**：image.html「亮度与色调 → 亮度模式」分段按钮 `#brightnessModeSeg`：
+  `rolloff`（默认）显示 `#rolloffField`（`#rolloff` step 0.001 默认 0.45，`#rolloffValue`），并只读显示
+  `#rolloffActualBrightness` = 实际全局亮度（尼特）= 参考白+(峰值-参考白)×rolloff，随参考白/峰值实时更新；
+  `global` 显示 `#globalBrightnessField`（`#globalBrightness/#globalBrightnessValue` 尼特，整数，范围 [参考白,峰值]，
+  HTML 初始标记 225，但首次切入时按当前实际亮度重填；峰值/参考白变化时保持绝对值、越界钳制）。切换按钮调用 `setBrightnessMode()`：
+  按当前实际 G 连续换算（rolloff→global: G=round(实际亮度)；global→rolloff: r=(G-参考白)/(峰值-参考白) 保留 0.001）。
+  `getCurrentSettings()` 二选一：rolloff 模式发 `rolloff`；global 模式发 `globalBrightnessNits`。参考白/峰值/输出格式变化
+  调 `syncBrightnessControls()`。CLI `hdrconv --global-brightness <nit>` 仍可覆盖图片 rolloff；视频链路不读该字段。
+- **GPU**：CUDA DLL/内核未改（已还原为 HEAD）；`gpu.rs` 的两个图片入口只多做同一 `G→r_eff` 换算，
+  仍调用原 `_v2` / `_bcurve`；旧 DLL 也无需更新符号。
+- **验证**：`cargo test` 新增 ICC / Ultra HDR 两单测：全局模式输出与「同 Settings 改用旧 rolloff=r_eff」
+  逐字节一致；并断言不同 y_max 的中灰输出仍不同（证明核心锚定未动）。GPU/CPU parity 新增全局亮度组。
+  `node tests/verify_image_global_brightness.js`（滚降模式 r=0.45 实际亮度、直接模式白端≈G、越界钳制、Ultra HDR maxBoost）；
+  `node_modules\electron\dist\electron.exe tests\verify_image_brightness_modes_ui.js`（真实 image.html：模式切换显隐、
+  默认滚降 0.45 显示实际 336.7 尼特、切换 G=round(336.65)=337、全局模式改峰值保持 G、参考白/范围钳制、
+  切回滚降 r=(G-参考白)/(峰值-参考白) 保留 0.001、滚降模式改峰值/系数时实际亮度实时更新）。
 
 ## 逐帧链路优化历程（本次核心工作）
 
