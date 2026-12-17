@@ -213,25 +213,27 @@
             </div>
           </div>
 
-          <!-- 内容信号（内容区 · 移植 hdr_preview：传递函数/色域，实时驱动预览；同时决定输出编码） -->
+          <!-- 内容信号（内容区 · 移植 hdr_preview：源信息决定输入解读；传递函数下拉只决定输出编码曲线） -->
           <div class="acc open" id="inputSignalAcc">
             <button class="acc-head"><span class="acc-title">内容信号<span class="acc-sub">传递函数 · 色域</span></span><svg class="ic">
                 <use href="#i-chevronRight" />
               </svg></button>
             <div class="acc-body">
               <div class="field">
-                <label for="videoInputTransfer">传递函数（输入解读 + 输出编码）</label>
+                <label for="videoInputTransfer">传递函数（输出编码曲线）</label>
                 <!--
-                  视频侧 2026 收敛：保留 auto + PQ + HLG 三个。HDR 路径下 PQ/HLG 即
-                  「输出编码传函」——预览按选定传函「导出呈现」（软膝色调映射），与导出一致；
-                  auto 跟 ffprobe 检测值（SDR → HLG，HDR 源 → 源传函）。其他曲线（sRGB/rec709/
-                  gamma/lin）仅在 SDR→SDR 场景下有旧用法，与 HDR 预览无交集，故不列出。
+                  视频侧保留 auto + PQ + HLG 三个。输入解读始终跟随实际源（ffprobe 传函；
+                  SDR/未标默认 HLG），下拉只选输出编码曲线（auto 跟随源；HDR10 与 Eclipsa
+                  基带都受它控制）。这样同一源在任意输出格式/曲线组合下，亮度 B 曲线与
+                  亮度域伽马都作用在同一份输入线性光上，不会因为选了 PQ 输出而把 SDR 码值
+                  当 PQ 码解码。其他曲线仅用于 SDR→SDR 旧场景，与 HDR 预览无交集，故不列出。
                 -->
                 <select id="videoInputTransfer" style="width:100%" aria-label="传递函数">
                   <option value="auto" selected>自动（按源色彩元数据）</option>
                   <option value="pq">PQ</option>
                   <option value="hlg">HLG</option>
                 </select>
+                <div class="support"><b>输入解读始终跟随源</b>（ffprobe 元数据；SDR/未标默认 HLG，不因输出曲线改变）。此处只选择<b>输出编码曲线</b>：HDR10 输出传函 / Eclipsa 基带传函；auto 跟随源传函。HDR10+PQ、HDR10+HLG、Eclipsa+PQ、Eclipsa+HLG 共用同一输入解码、亮度 B 曲线与亮度域伽马。</div>
               </div>
               <div class="field">
                 <label for="videoInputPrimaries">色域（输入解读 + 输出编码）</label>
@@ -253,12 +255,6 @@
               </div>
               <div class="support" id="vEclipsaOutputNote" style="display:none;border:1px solid var(--outline,#888);padding:8px 10px;border-radius:8px">
                 <b>输出格式为 Eclipsa 时</b>：输出传函<b>可选 PQ / HLG（两选一）</b>；输出色域<b>跟随上方「色域」参数</b>
-              </div>
-              <!-- SDR 源 + 输出传函 PQ 的提示（A1：提示不阻止，由 JS applyContentControls 控制显隐）。
-                   此前 JS 引用了 #vSdrPqWarn 但**元素从未存在** → 提示永不显示，死代码，
-                   并让 tests/check_inline_syntax.js 一直报 ID MISSING。此处按上方同类提示的样式补齐。 -->
-              <div class="support" id="vSdrPqWarn" style="display:none;border:1px solid var(--outline,#888);padding:8px 10px;border-radius:8px">
-                <b>SDR 源 + 输出传函 PQ</b>：画面会明显<b>发暗</b>——PQ 是绝对亮度编码，SDR 码值按 PQ 解读后整体下移。若非有意如此，请把「传递函数」改回 <b>HLG</b> 或 <b>自动</b>。
               </div>
             </div>
           </div>
@@ -512,7 +508,6 @@
     // 内容区（hdr_preview 移植）：输入信号（须在 updateEclipsaPanel 初始化调用之前声明，锁定时会引用）
     const vInputTransfer = document.getElementById('videoInputTransfer')
     const vInputPrimaries = document.getElementById('videoInputPrimaries')
-    const vSdrPqWarn = document.getElementById('vSdrPqWarn')  // SDR + PQ 警告（A1：提示不阻止）
     // 「内容信号」说明行：updateContentSignalInfo() 会写它，而 updateEclipsaPanel() 在初始化时
     // 就会间接触发该函数 —— 必须在此处（早于两个函数与 updateEclipsaPanel() 的调用）声明，
     // 否则 const 的 TDZ 会抛 "Cannot access 'vHdrInfo' before initialization"。
@@ -523,9 +518,9 @@
     // Eclipsa 支持 HEVC 与 AV1（Rust attach-eclipsa 自动探测 codec 分流）；
     // AV1-NVENC 输出为 10-bit，Rust 注入同样成立。不再强制切回 HEVC。
     function enforceEclipsaCodec() { /* 保留为空：P1 起 AV1 + Eclipsa 已支持 */ }
-    // Eclipsa 传函状态：Eclipsa 时「传递函数」下拉锁定为 **PQ / HLG 两选一**（其余选项置灰），
-    // 值表示「输出编码传函」；输入解读始终按 autoInputSignal（自动检测，SDR 内容默认 HLG，
-    // 与导出一致、预览不过曝）——把 SDR 素材当 PQ 码解码才会发暗/过曝。
+    // 传函状态下拉只表示「输出编码曲线」（HDR10 输出传函 / Eclipsa 基带传函）；
+    // 输入解读始终按 autoInputSignal（自动检测，SDR/未标内容默认 HLG），不随输出曲线改写。
+    // Eclipsa 时下拉锁定为 PQ / HLG 两选一（auto 置灰）：Eclipsa 基带必须明确 PQ 或 HLG。
     let vInputTransferLocked = false   // Eclipsa 时传函下拉进入 PQ/HLG 两选一
     let vInputTransferPrev = null      // 锁定前的下拉值（退出 Eclipsa 时恢复）
     let vEclipsaTf = 'pq'              // Eclipsa 下选定的输出传函（'pq' | 'hlg'）
@@ -544,35 +539,51 @@
     // （切回预览时会清空 HDR 格重建画布，故必须持有引用以便重新挂回）
     let hdrOutVideo = null
     /**
+     * 解析当前「内容信号」：
+     *   tf    = 输入解读（始终跟随实际源：ffprobe 探测值；SDR/未标默认 HLG）
+     *   outTf = 输出编码曲线（HDR10 取下拉 pq/hlg/auto→源；Eclipsa 取 vEclipsaTf）
+     *   gamut = 当前输入/输出色域选择（auto → 源探测/709）
+     * 预览 applyContentControls、导出 settings、Eclipsa 预分析都从这里取值，避免各写一套。
+     */
+    function resolveVideoSignalSelection() {
+      const raw = vInputTransfer && vInputTransfer.value
+      const gSel = vInputPrimaries && vInputPrimaries.value
+      const detected = autoInputSignal.tf || 'hlg'
+      const isEclipsa = !!(vFormatSelect && vFormatSelect.value === 'eclipsa')
+      const isPqOrHlg = (v) => v === 'pq' || v === 'hlg'
+      // 输入解读永远跟源，绝不因 HDR10 下拉选了 PQ 就把 SDR 码值当 PQ 码解码。
+      const tf = detected
+      const outTf = isEclipsa
+        ? (vEclipsaTf || 'pq')
+        : (isPqOrHlg(raw) ? raw : (autoInputSignal.tf || 'hlg'))
+      const gamut = (gSel === 'auto' || !gSel) ? (autoInputSignal.gamut || '709') : gSel
+      return { tf, outTf, isEclipsa, gamut }
+    }
+    /**
      * 刷新「内容信号」那行说明（vHdrInfo）。
-     * 每次改动输入传递函数 / 输入色域都重算，避免出现「已自动应用 HLG」这类**过时的一次性提示**：
-     * 源探测、自动兜底、用户手选三种来源分别说清，且始终反映**当前**生效值。
+     * 输入解读（跟随源）与输出编码曲线（下拉）分开表述，避免把「输出选 PQ」误读成
+     * 把 SDR 源按 PQ 解码；自动回退 HLG 时说明是 SDR/未标源。
      */
     function updateContentSignalInfo() {
       if (!vHdrInfo) return
       const tSel = vInputTransfer && vInputTransfer.value
       const gSel = vInputPrimaries && vInputPrimaries.value
       const d = autoDetected
-      const isAutoTf = !tSel || tSel === 'auto'
       const isAutoG = !gSel || gSel === 'auto'
       // 尚未探测过任何源（未加载视频）→ 不写内容信号说明，避免与「实时 HDR 预览…」提示重复/误导
       if (!d.tf && !d.gamut && tSel !== 'pq' && tSel !== 'hlg') return
-      // 自动模式下 SDR 源兜底为 HLG；手选时直接用所选值
-      const effTf = isAutoTf ? (autoInputSignal.tf || d.tf || 'hlg') : tSel
+      const sel = resolveVideoSignalSelection()
+      const inTf = sel.tf
       const effG = isAutoG ? (autoInputSignal.gamut || d.gamut || '709') : gSel
       let msg = ''
-      if (isAutoTf) {
-        if (d.tf) {
-          msg += '输入传递函数：源 = ' + d.tf.toUpperCase() + '（ffprobe 探测）'
-        } else if (effTf === 'hlg') {
-          msg += '输入传递函数：源为 SDR（未标传递函数），按 HLG 兜底解读'
-        } else {
-          msg += '输入传递函数：源未标传递函数，按 ' + effTf.toUpperCase() + ' 解读'
-        }
+      if (d.tf) {
+        msg += '输入解读：源 = ' + inTf.toUpperCase() + '（ffprobe 探测）'
+      } else if (inTf === 'hlg') {
+        msg += '输入解读：源为 SDR/未标传递函数，按 HLG 兜底'
       } else {
-        msg += '输入传递函数：手动指定 ' + effTf.toUpperCase()
-        if (d.tf && d.tf !== effTf) msg += '（源 ffprobe 为 ' + d.tf.toUpperCase() + '）'
+        msg += '输入解读：源未标传递函数，按 ' + inTf.toUpperCase() + ' 解读'
       }
+      msg += ' · 输出编码：' + sel.outTf.toUpperCase() + ((!tSel || tSel === 'auto') && !sel.isEclipsa ? '（跟随源）' : '（手动指定）')
       msg += ' · 色域：' + effG.toUpperCase()
       // 传递函数下拉有 auto 项、色域下拉的值是探测后填进去的（选择框里区分不出「自动填入」），
       // 所以按「当前值是否等于源探测值」来判定来源，比看 selectedOptions 更诚实。
@@ -592,10 +603,9 @@
       if (sceneSenseField) sceneSenseField.style.display = isScene ? '' : 'none'
       if (minWindowField) minWindowField.style.display = isScene ? '' : 'none'
       if (fmtSupport && on) fmtSupport.textContent = 'Eclipsa：在 HDR 基带之上附加 ST 2094-50（参考白 = 上方白点 + 每窗 headroom 自适应）动态元数据'
-      // 传函：Eclipsa → 仅允许 PQ / HLG 选（auto 置灰，「输出编码」必须明确）；
-      // 退出 → 恢复 auto 可选（下拉回到之前的值，未手选过则回 auto）。
+      // 传函：Eclipsa → 仅允许 PQ / HLG 选（auto 置灰，基带传函必须明确）；
+      // 退出 → 恢复 auto 可选（下拉回到之前的值；auto 保持 auto，不固化成源传函）。
       // vEclipsaTf 独立维护（不依赖下拉当前值）：用于导出设置与 AGTM 元数据。
-      // SDR + PQ 会发暗（MDR 对 SDR 码值非线性压缩），改用提示而非强禁。
       if (vInputTransfer) {
         const isPqOrHlg = (v) => v === 'pq' || v === 'hlg'
         if (on && !vInputTransferLocked) {
@@ -613,7 +623,6 @@
           for (const o of vInputTransfer.options) o.disabled = false
           vInputTransfer.value = vInputTransferPrev || 'auto'
           vInputTransferPrev = null
-          if (vInputTransfer.value === 'auto' && autoInputSignal.tf) vInputTransfer.value = autoInputSignal.tf
         }
       }
       // 退出 Eclipsa → 关闭动态 2094-50 预览（元数据只对 Eclipsa 导出有意义）
@@ -1041,37 +1050,17 @@
       refreshHdrPreview()
     }
     // 内容区控件 → 预览模块（输入解读 + 输出编码传函 → 预览与导出 WYSIWYG）
-    // 语义：下拉 = auto / pq / hlg（视频侧 2026 收敛：其余曲线移除）。
-    //   - auto → 跟 ffprobe 检测值（autoInputSignal.tf，SDR 默认 hlg）
-    //   - pq/hlg → 预览与导出都用这条「输出传函」（HDR10 与 Eclipsa 一致走软膝导出呈现）
-    // Eclipsa 锁定时 auto 不可选（updateEclipsaPanel 已置灰），但 pq/hlg 都允许——
-    // SDR + PQ 会发暗已用 UI 提示而非强禁（A1 方案）。
-    //
-    // 输入解读 vs 输出编码 严格分家：
-    //   - Eclipsa 锁定时输入解读**永远跟源**（不当 SDR 当 PQ 码解码 → 必发暗/过曝）；
-    //   - 非 Eclipsa：auto → 检测，否则下拉值（HDR10 + 下拉 pq = 用户显式选 PQ 解读，
-    //     PQ 源/SDR 显式选 PQ 都会发暗，由 vSdrPqWarn 提示）。
+    // 语义（HDR10 与 Eclipsa 一致，输入解读与输出曲线严格分家）：
+    //   - 输入解读（tf/isHdr/tf 色域）永远跟源：ffprobe 探测值；SDR/未标默认 HLG；
+    //   - 输出编码曲线（outTf）才由下拉决定：auto 跟随源，pq/hlg 为显式输出曲线；
+    //     Eclipsa 下取 vEclipsaTf（基带必须明确 PQ/HLG）。
+    // 因此 HDR10+PQ 不再把 SDR 码值当 PQ 码解码；四种组合的亮度 B 曲线与
+    // 亮度域伽马都作用在同一份输入线性光上，语义一致。
     function applyContentControls() {
       // 参数改动 → 已导出的结果不再对应当前参数，自动回到预览视图（需重新转换）
       revertToPreviewIfExported()
       if (!window.HdrPreviewMedia) return
-      const gSel = vInputPrimaries && vInputPrimaries.value
-      const raw = vInputTransfer && vInputTransfer.value
-      const detected = autoInputSignal.tf || 'hlg'
-      const isEclipsa = !!(vFormatSelect && vFormatSelect.value === 'eclipsa')
-      // 输入解读（EOTF）
-      const tf = isEclipsa ? detected : ((raw === 'auto' || !raw) ? detected : raw)
-      // 输出编码（outTf → 预览走 PQ/HLG 软膝导出呈现分支）
-      let outTf
-      if (isEclipsa) {
-        // Eclipsa 锁定：下拉是「输出编码」两选一（auto 不可选），取 vEclipsaTf
-        outTf = vEclipsaTf || 'pq'
-      } else if (raw === 'pq' || raw === 'hlg') {
-        outTf = raw
-      } else {
-        outTf = (detected === 'pq' || detected === 'hlg') ? detected : null
-      }
-      const gamut = (gSel === 'auto') ? (autoInputSignal.gamut || '709') : gSel
+      const { tf, outTf, isEclipsa, gamut } = resolveVideoSignalSelection()
       const dispPeak = parseInt(vHdrIntensity.value, 10) || 500
       // SDR→HDR 提升（与导出链路同源，WYSIWYG）：
       //   导出端用 peak = peakNits/whiteNits 把 SDR 白点提到 HDR 峰值；预览端也按同样
@@ -1085,16 +1074,8 @@
       // 亮度域伽马（与导出 imageGamma 同式；B 曲线内 y^γ，只改亮度不改色度）
       const imageGamma = currentImageGamma()
       // isHdr：源真 HDR（PQ/HLG）时走源原生 gain；SDR 源（即使 autoInputSignal.tf='hlg'）
-      // 走 sdrGain 链路——这是导出端的"×peak/white"提升同步点，也是 Eclipsa 选 PQ/HLG
-      // 切换能否真的产生观感差异的关键：SDR 源下，tf='hlg' 仍然要按 SDR 处理（不开 HLG OOTF）
+      // 走 sdrGain 链路——这是导出端的"×peak/white"提升同步点；SDR 源绝不开 HLG OOTF。
       window.HdrPreviewMedia.applyContent({ tf, gamut, dispPeak, outTf, sdrGain, whiteNits, peakNits, rolloff, imageGamma, isHdr: !!autoInputSignal.isHdr })
-      // SDR + PQ 警告（A1）：源是 SDR（autoInputSignal.tf 是 hlg/sdr/auto/空）且
-      // 当前「输出传函」= pq 时点亮，不阻止（用户自主选择）。
-      // 注：auto 状态（未加载视频）不显示警告——无意义的提示。
-      if (vSdrPqWarn) {
-        const isSdr = !autoInputSignal.tf || autoInputSignal.tf === 'hlg' || autoInputSignal.tf === 'sdr' || autoInputSignal.tf === 'auto'
-        vSdrPqWarn.style.display = (isSdr && outTf === 'pq') ? '' : 'none'
-      }
       // 显示口径提示：Eclipsa 动态映射前基带 / HLG 参考显示器 / PQ 绝对基带
       updateVideoBrightnessScopeNote(isEclipsa, outTf)
     }
@@ -1111,11 +1092,11 @@
       autoDetected.tf = hdrTf[info.colorTransfer] || null
       autoDetected.gamut = g || null
       autoDetected.isHdr = !!hdrTf[info.colorTransfer]
-      if (vInputTransfer && vInputTransfer.value === 'auto') { vInputTransfer.value = t }
+      // 下拉是输出编码曲线：auto 保持 auto（不固化成源传函），由解析函数按源实时求值。
       if (g && vInputPrimaries && vInputPrimaries.value === 'auto') { vInputPrimaries.value = g }
       autoInputSignal.tf = t
       autoInputSignal.isHdr = !!hdrTf[info.colorTransfer]
-      if (g) autoInputSignal.gamut = g
+      autoInputSignal.gamut = g || null
       applyContentControls()
       updateContentSignalInfo()
     }
@@ -1238,14 +1219,14 @@
       currentVideoOutput = out
       const whiteNits = parseInt(vWhiteNits.value, 10) || 203
       const peakNits = parseInt(vHdrIntensity.value, 10) || evToNits(1.30, whiteNits)
-      // 内容信号（合并语义）：auto → ffprobe 检测值；SDR 传函默认 HLG、色域默认 709。
-      // Eclipsa 锁定时 inputTransfer 仍 = 检测值（不当 SDR 当 PQ 码解码；与 applyContentControls 同源）
-      const inputTransfer = vInputTransferLocked
-        ? (autoInputSignal.tf || 'hlg')
-        : ((vInputTransfer && vInputTransfer.value && vInputTransfer.value !== 'auto')
-            ? vInputTransfer.value : (autoInputSignal.tf || 'hlg'))
-      const inputPrimaries = (vInputPrimaries && vInputPrimaries.value && vInputPrimaries.value !== 'auto')
-        ? vInputPrimaries.value : (autoInputSignal.gamut || '709')
+      // 内容信号（与 applyContentControls 同一解析函数）：
+      //   inputTransfer = 实际源解读（ffprobe 探测值；SDR/未标默认 HLG），与输出格式/曲线无关；
+      //   outputTransfer = 下拉所选的输出编码曲线（HDR10 输出传函 / Eclipsa 基带传函）。
+      // 这样 HDR10+PQ 的 /video-frame 输入解码、亮度 B 曲线与亮度域伽马与其余三组合一致，
+      // 只在最后 zscale/编码阶段把同一份基带编码成 PQ。
+      const signal = resolveVideoSignalSelection()
+      const inputTransfer = signal.tf
+      const inputPrimaries = signal.gamut
       const fmtSel = (vFormatSelect && vFormatSelect.value) || 'hdr10'
       const settings = {
         // 固定「逐帧单层色调映射」（「转换方式」参数已移除）：曝光 = 峰值/白点（=2^EV），不乘避免压暗 HDR
@@ -1261,21 +1242,16 @@
         // 有效滚降系数 r_eff（0..1）：亮度滚降模式直接取系数，直接全局亮度模式按 G 换算；
         // 由 /video-frame 基带重建、analyze-eclipsa 与预览 applyContent 共用同一值（核心算法不改）
         rolloff: currentRolloff(),
-        // 内容信号合并语义：传递函数/色域 同值用于 输入解读 + 输出编码（auto → ffprobe 检测值；
-        // SDR 传函默认 HLG、色域默认 709）
+        // 输入信号：传递函数永远跟源（SDR/未标默认 HLG）；色域按上方选择/探测
         inputTransfer,
         inputPrimaries,
         // 输出传函（与预览 outTf 同源：WYSIWYG）：
-        //   - Eclipsa：取 vEclipsaTf（pq/hlg，updateEclipsaPanel 锁定）
-        //   - HDR10：取下拉值（pq/hlg）；auto → 检测值；其他 → inputTransfer 兜底
+        //   - Eclipsa：取 vEclipsaTf（pq/hlg，updateEclipsaPanel 锁定）作为基带传函
+        //   - HDR10：下拉显式 pq/hlg；auto → 跟随源传函
         // ST 2094-50 分析端按基带传函换算亮度（PQ → PQ EOTF；HLG → HLG EOTF+OOTF 显示尼特），
         // 与 video_converter 双重兜底
-        outputTransfer: (fmtSel === 'eclipsa')
-          ? (vEclipsaTf || 'pq')
-          : (((vInputTransfer && (vInputTransfer.value === 'pq' || vInputTransfer.value === 'hlg'))
-              ? vInputTransfer.value
-              : inputTransfer)),
-        outputPrimaries: (fmtSel === 'eclipsa') ? ((inputPrimaries === 'p3') ? 'p3' : '2020') : inputPrimaries,
+        outputTransfer: signal.outTf,
+        outputPrimaries: (fmtSel === 'eclipsa') ? ((signal.gamut === 'p3') ? 'p3' : '2020') : signal.gamut,
         crf: parseInt(vCrf.value, 10),
         maxWidth: parseInt(vMaxWidth.value, 10),
         encoder: currentEncoder(),

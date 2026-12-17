@@ -77,7 +77,7 @@ declare namespace HdrIpc {
    */
   type UiPrimaries = '709' | '470m' | '470bg' | '601' | '240m' | 'film' | '2020' | 'xyz' | '431' | 'p3' | '22'
 
-  /** 视频链路的输入传递函数：video.html 把 auto 解析后只会送这两个值 */
+  /** 视频链路的传递函数值：输入解读始终跟源（SDR/未标默认 HLG）；输出曲线由下拉决定，只会送 pq/hlg */
   type VideoTransfer = 'pq' | 'hlg'
 
   type RgbAdjustment = {
@@ -310,10 +310,11 @@ declare namespace HdrIpc {
      * `analyze-eclipsa`、预览 `HdrPreviewMedia` 与 AGTM 缓存键共用同一 r_eff。
      */
     rolloff: number
-    /** 已解析，不会是 'auto' */
+    /** 实际输入解读（ffprobe 探测值；SDR/未标默认 HLG），不会随输出曲线改写 */
     inputTransfer: VideoTransfer
     /** 已解析，不会是 'auto' */
     inputPrimaries: UiPrimaries
+    /** 输出编码曲线（HDR10 输出传函 / Eclipsa 基带传函）；auto 已在页面解析为跟随源 */
     outputTransfer: VideoTransfer
     outputPrimaries: 'p3' | '2020' | UiPrimaries
     /** #videoCrf，range 0–28；**无 `||` 兜底 → 可能 NaN** */

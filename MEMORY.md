@@ -145,6 +145,20 @@
   GPU parity 默认 gamma 仍通过。扩展 `tests/verify_video_brightness_modes_ui.js` 验证伽马 UI/当前值/AGTM设置/缓存键；
   新增 `tests/verify_video_image_gamma_preview.js`（真实 WebGL2：中灰 0.8→209、1.0→173、1.2→139 灰阶，三通道一致）。
 
+## 视频侧 HDR10+PQ 伽马语义对齐（2026-12）
+
+- **问题**：HDR10+PQ 时「传递函数」下拉仍按旧的合并语义同时当输入解读，SDR 源选 PQ 输出会把 SDR 码值按 PQ 解码；
+  其余三种组合（HDR10+HLG、Eclipsa+PQ、Eclipsa+HLG）的输入解读都是源探测值（SDR/未标→HLG），因此同一伽马在
+  HDR10+PQ 下作用在 PQ 暗场线性光上，观感/数值与另外三种不一致（中灰 γ=1.0 从 90 掉到 24）。
+- **修复**：`views/video.html` 的输入解读与输出编码彻底分家（Eclipsa 原本已如此）：
+  `resolveVideoSignalSelection()` 统一解析——`tf = autoInputSignal.tf || 'hlg'`（始终跟源，不再被下拉改写）；
+  `outTf = Eclipsa ? vEclipsaTf : (下拉 pq/hlg ? 下拉 : 源传函)`，只决定输出曲线。预览 `applyContentControls()`、
+  导出 `doConvertVideo()` 全部改用同一函数；`inputTransfer` 固定源解读，`outputTransfer` 取所选输出曲线。
+  下拉改名「传递函数（输出编码曲线）」，移除“SDR+PQ 会发暗”的过时警告；`auto` 不再被固化成源传函。
+- **验证**：新增 `tests/verify_video_gamma_output_combos.js`（真实 WebGL2 + 真实导出点击 + ipcMain 捕获 settings）：
+  四种组合在 γ=0.8/1.0/1.2 下预览均为 126/90/67 且逐值一致；导出的 `inputTransfer` 均为 hlg、仅 `outputTransfer`
+  随曲线变化、`imageGamma` 同值；HDR PQ 源四种组合输入解读均为 pq、输出曲线仍可独立选 hlg/pq。
+
 ## 逐帧链路优化历程（本次核心工作）
 
 按时间顺序记录，每步的原因和教训：

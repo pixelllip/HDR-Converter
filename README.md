@@ -3,7 +3,7 @@
 SDR 图片 / 视频 → HDR 的 Windows 桌面转换工具。
 
 - **图片**：HDR PNG（Rec.2020/PQ + ICC）、HDR JPEG（ICC 增益）、**Ultra HDR JPEG**（增益图双 JPEG，Android/Chrome 可解析）
-- **视频**：SDR → **HDR10 / HLG MP4**（HEVC / AV1，10-bit；输出传递函数/色域跟随「内容信号」），并可选附加 **Eclipsa（ST 2094-50 动态元数据，基带传函锁定 PQ/HLG 两选一，色域可选 P3/BT.2020）**
+- **视频**：SDR → **HDR10 / HLG MP4**（HEVC / AV1，10-bit；输入解读始终跟随源元数据、SDR/未标默认 HLG；「传递函数」下拉只选输出编码曲线，色域跟随「内容信号」），并可选附加 **Eclipsa（ST 2094-50 动态元数据，基带传函锁定 PQ/HLG 两选一，色域可选 P3/BT.2020）**
 - 后端为 **Rust（hdrconv，唯一引擎）**；Kotlin JVM 后端已停止维护并归档（`archive/kotlin-backend/`）
 - 全程可选 **CUDA GPU 加速**（图片 ICC 链路与增益图、视频逐帧 16-bit 重建（CLI 与 Electron `/video-frame` 均已接入 CUDA 帧泵）/ NVDEC 解码 / NVENC 编码），不可用时自动回退 CPU
 
