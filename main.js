@@ -123,7 +123,12 @@ function waitBackendReady(port, timeoutMs = 30000) {
  */
 function tryStartEngine(label, exe, args) {
   return new Promise((resolve) => {
-    backendProcess = spawn(exe, args, { cwd: MAIN_CWD, windowsHide: true })
+    // Electron 桌面端默认尝试 CUDA 后端（HDRCONV_GPU=1）：能否真正启用由 hdrconv 自行判定
+    // （未编译 gpu feature / 无 NVIDIA 卡 / DLL 缺失 → GPU 不可用，自动回退 CPU）；
+    // 需要强制纯 CPU 时可显式设 HDRCONV_GPU=0。此前未设置 → Rust 后端即使带 GPU 符号也始终走 CPU。
+    const backendEnv = { ...process.env }
+    if (!backendEnv.HDRCONV_GPU) backendEnv.HDRCONV_GPU = '1'
+    backendProcess = spawn(exe, args, { cwd: MAIN_CWD, windowsHide: true, env: backendEnv })
     // 显式按 UTF-8 解码后端子进程的字节流，避免 Windows 终端按 GBK 显示中文乱码
     if (backendProcess.stdout && typeof backendProcess.stdout.setEncoding === 'function') {
       backendProcess.stdout.setEncoding('utf8')
@@ -744,6 +749,10 @@ ipcMain.handle('analyze-eclipsa-windows', async (_event, payload) => {
   // 白点滚降：动态 2094-50 预览按与导出帧重建相同的 B 曲线估算 SDR 源亮度
   if (settings && Number.isFinite(Number(settings.rolloff))) {
     args.push('--rolloff', String(Math.max(0, Math.min(1, Number(settings.rolloff)))))
+  }
+  // SDR 源模拟亮度域伽马（与导出视频帧重建 settings.imageGamma 同式；缺省 1.0）
+  if (settings && Number.isFinite(Number(settings.imageGamma))) {
+    args.push('--image-gamma', String(Math.max(0.1, Math.min(2, Number(settings.imageGamma)))))
   }
   args.push('--ffmpeg', videoConverter.FFMPEG)
   args.push('--ffprobe', videoConverter.FFPROBE)

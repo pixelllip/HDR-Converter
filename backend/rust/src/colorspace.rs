@@ -633,7 +633,8 @@ pub fn primaries_to_709_matrix(name: Option<&str>) -> Option<[f64; 9]> {
 }
 
 /// 输入解读编解码器：像素码值（输入传递函数/色域）→ BT.709 线性光。
-/// GPU FFI 固定 sRGB/BT.709 假设 → 非默认解读必须走 CPU 重建（调用侧用 `is_default()` 判断）。
+/// 图片 GPU 内核固定 sRGB/BT.709 假设 → 非默认解读走 CPU（调用侧用 `is_default()` 判断）；
+/// 视频 GPU 内核（`*_rolloff_codec`）接受本结构导出的 `transfer_code` + 3×3 矩阵，任意输入解读均可走 GPU。
 #[derive(Debug, Clone)]
 pub struct InputCodec {
     transfer: Option<String>,
@@ -658,6 +659,25 @@ impl InputCodec {
     /// 是否默认解读（sRGB / BT.709）—— 默认时与旧 srgb_to_linear 行为一致
     pub fn is_default(&self) -> bool {
         self.transfer.is_none() && self.mat.is_none()
+    }
+
+    /// GPU 视频内核的输入传递函数编码（与 `hdr_gpu_ffi.cu` 的 `transfer` 参数一致）：
+    /// 0=sRGB（含 rec709/rec2020_10/12 同式） 1=PQ 2=HLG 3=g22 4=g28 5=lin。
+    /// 与 CPU `eotf()` 的 match 分支一一对应。
+    pub fn transfer_code(&self) -> i32 {
+        match self.transfer.as_deref() {
+            Some("pq") => 1,
+            Some("hlg") => 2,
+            Some("g22") => 3,
+            Some("g28") => 4,
+            Some("lin") => 5,
+            _ => 0,
+        }
+    }
+
+    /// 输入色域 → BT.709 的行主序 3×3 矩阵；`None` = 单位阵（709/未知）。
+    pub fn matrix(&self) -> Option<[f64; 9]> {
+        self.mat
     }
 
     /// 码值 → BT.709 线性（先按输入传递函数 EOTF，再按输入色域 →709 矩阵）

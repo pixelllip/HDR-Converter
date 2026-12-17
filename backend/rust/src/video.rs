@@ -41,6 +41,8 @@ pub struct VideoOptions {
     pub peak_nits: f64,
     pub white_nits: f64,
     pub gamma: f64,
+    /// 亮度域伽马（settings.image_gamma，0.1~2，默认 1.0；与图片侧同式）
+    pub image_gamma: f64,
     /// 白点滚降系数 0..1（1=白点到峰值，0=白点保持参考白）；与图片侧共用亮度 B 曲线
     pub rolloff: f64,
     pub crf: u32,
@@ -67,6 +69,7 @@ impl Default for VideoOptions {
             white_nits: DEFAULT_WHITE_NITS,
             gamma: 0.9,
             rolloff: 0.45,
+            image_gamma: 1.0,
             crf: 20,
             encoder: "x265".into(),
             max_width: None,
@@ -765,6 +768,7 @@ pub fn run_video(input: &Path, output: &Path, opts: &VideoOptions) -> Result<Vid
         white_nits,
         gamma: opts.gamma,
         rolloff: opts.rolloff.clamp(0.0, 1.0),
+        image_gamma: opts.image_gamma.clamp(0.1, 2.0),
         ..Settings::default()
     };
 
@@ -806,8 +810,12 @@ pub fn run_video(input: &Path, output: &Path, opts: &VideoOptions) -> Result<Vid
     let failed = Arc::new(AtomicBool::new(false));
     let workers_done = Arc::new(AtomicBool::new(false));
     // GPU 帧泵：pinned 双缓冲 + 多槽 stream（HDRCONV_GPU=1 + 可用时），共享锁保证槽位互斥。
-    // GPU FFI 固定 sRGB/BT.709 假设 → 非默认输入解读（输入传递函数/色域）时强制 CPU。
-    let gpu_ok = settings.input_transfer.is_none() && settings.input_primaries.is_none();
+    // 输入解读（传递函数 HLG/PQ/g22/g28/lin/sRGB + 输入色域→709 矩阵）通过 codec 扩展传入 GPU；
+    // 视频 GPU 内核的 tone_gain 固定按 gamma=1.0；非 1.0 亮度域伽马走 CPU（结果与预览/导出公式一致）
+    let gpu_ok = (settings.image_gamma - 1.0).abs() < 1e-12;
+    let gpu_codec = crate::colorspace::InputCodec::from_settings(&settings);
+    let gpu_transfer = gpu_codec.transfer_code();
+    let gpu_matrix = gpu_codec.matrix();
     let pump: Option<Arc<std::sync::Mutex<crate::gpu::FramePump>>> =
         if gpu_ok && crate::gpu::gpu_enabled() && crate::gpu::gpu_available() {
             crate::gpu::FramePump::try_new(tx.clone()).map(|p| Arc::new(std::sync::Mutex::new(p)))
@@ -861,18 +869,41 @@ pub fn run_video(input: &Path, output: &Path, opts: &VideoOptions) -> Result<Vid
                                 peak,
                                 settings.rolloff.clamp(0.0, 1.0),
                             ]);
-                            let done = {
+                            let (done, gpu_failed) = {
                                 // 锁内只提交+逐出；发送在锁外（有界通道可能阻塞）
                                 let mut p = pump.lock().unwrap();
-                                p.submit(i, &img.pixels, img.width, img.height, &params)
+                                let d = p.submit_codec(
+                                    i,
+                                    &img.pixels,
+                                    img.width,
+                                    img.height,
+                                    &params,
+                                    gpu_transfer,
+                                    gpu_matrix.as_ref(),
+                                );
+                                let f = p.take_failed();
+                                (d, f)
                             };
                             match done {
                                 Ok(done) => {
+                                    let mut send_aborted = false;
                                     for (f, pam) in done {
                                         if tx.send((f, pam)).is_err() {
                                             failed.store(true, Ordering::Relaxed);
+                                            send_aborted = true;
                                             break;
                                         }
+                                    }
+                                    if send_aborted {
+                                        break;
+                                    }
+                                    if let Some((_, msg)) = gpu_failed.first() {
+                                        failed.store(true, Ordering::Relaxed);
+                                        let _ = tx.send((
+                                            usize::MAX,
+                                            format!("帧 {i} GPU 重建失败: {msg}").into_bytes(),
+                                        ));
+                                        break;
                                     }
                                 }
                                 Err(e) => {
@@ -888,19 +919,18 @@ pub fn run_video(input: &Path, output: &Path, opts: &VideoOptions) -> Result<Vid
                         }
                         // CPU / 同步 GPU 路径
                         let result: Result<Vec<u8>> = (|| {
-                            let pam = if let Some(px) =
-                                crate::gpu::try_gpu_reconstruct_transform16_pixels(
+                            let gpu_px = if gpu_ok && crate::gpu::gpu_enabled() {
+                                crate::gpu::try_gpu_reconstruct_transform16_pixels_codec(
                                     &img.pixels,
                                     img.width,
                                     img.height,
+                                    &settings,
                                     peak,
-                                    settings.gamma,
-                                    settings.rgb.red,
-                                    settings.rgb.green,
-                                    settings.rgb.blue,
-                                    peak,
-                                    settings.rolloff.clamp(0.0, 1.0),
-                                ) {
+                                )
+                            } else {
+                                None
+                            };
+                            let pam = if let Some(px) = gpu_px {
                                 ultra_hdr::pam_with_pixels(img.width, img.height, &px)
                             } else {
                                 ultra_hdr::reconstruct_linear_hdr_transform(
@@ -945,11 +975,12 @@ pub fn run_video(input: &Path, output: &Path, opts: &VideoOptions) -> Result<Vid
         // 收尾：所有 worker 结束后 flush 泵内剩余帧 + 释放 channel 发送端
         if workers_done.load(Ordering::SeqCst) {
             if let Some(pump) = &pump {
-                let done = {
+                let (done, gpu_failed) = {
                     let mut p = pump.lock().unwrap();
                     let d = p.flush();
+                    let f = p.take_failed();
                     p.close_tx();
-                    d
+                    (d, f)
                 };
                 for (i, pam) in done {
                     if i == usize::MAX {
@@ -969,6 +1000,11 @@ pub fn run_video(input: &Path, output: &Path, opts: &VideoOptions) -> Result<Vid
                     ) {
                         feed_err = Some(e);
                         break;
+                    }
+                }
+                if feed_err.is_none() {
+                    if let Some((_, msg)) = gpu_failed.first() {
+                        feed_err = Some(anyhow!("GPU 帧重建失败: {msg}"));
                     }
                 }
             }
@@ -1152,6 +1188,7 @@ pub fn run_video(input: &Path, output: &Path, opts: &VideoOptions) -> Result<Vid
                 source_transfer: None, // attach 侧沿用 base_is_hlg 语义
                 sdr_peak_nits: 1000.0, // attach 无 SDR 分支，占位
                 rolloff: 0.45,         // 同上（分析已滚降的 HDR10 基带）
+                image_gamma: 1.0,      // 同上（attach 无 SDR 分支，占位）
                 ffmpeg: ffmpeg.clone(),
                 ffprobe: ffprobe.clone(),
             };

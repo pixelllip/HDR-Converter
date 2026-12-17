@@ -6,15 +6,18 @@
 //! 本模块经 libloading 加载该 DLL（`hdr_ffi_*`），覆盖加速点：
 //!   apply_hdr_rec2020_pq_v2（png/jpg_icc 像素链路：明度 B 曲线 + 输出色域 + Oklab 色域拓展）、
 //!   compute_gainmap_bcurve（Ultra HDR 增益图：B 曲线 + 局部镜面高光 top-hat）、
-//!   apply_hdr_transform（legacy）、srgb_to_p3、reconstruct_transform16（视频逐帧单层色调映射）。
+//!   apply_hdr_transform（legacy）、srgb_to_p3、reconstruct_transform16（视频逐帧单层色调映射）、
+//!   reconstruct_transform16_rolloff_codec / frame_submit_rolloff_codec（视频逐帧 B 曲线 + 滚降 +
+//!   任意输入解读：传递函数 EOTF + 输入色域→709 矩阵，Electron GUI 的 HLG/PQ 输入也可走 GPU）。
 //!
 //! ## 启用与精度
 //! - 默认构建（无 feature）→ CPU；`cargo build --features gpu` 编译绑定；
 //!   运行时需 DLL 可加载 **且** 环境变量 `HDRCONV_GPU=1`（显式选择，避免破坏 CPU 基准对齐）。
 //! - GPU 内核为 **float32**（Kotlin CPU 为 float64）→ 输出可能与 CPU 差 ±1（8-bit）或 ±几十（16-bit）；
 //!   保持默认 CPU 走逐位对齐契约，GPU 作为速度优先选项（见 tests 的 GPU==CPU 对照测量）。
-//! - **输入解读固定 sRGB / BT.709**：`InputCodec` 非默认（PQ/HLG/其它输入色域）时这两个
+//! - **图片入口输入解读固定 sRGB / BT.709**：`InputCodec` 非默认（PQ/HLG/其它输入色域）时两个
 //!   图片入口直接返回 `None`，由 CPU 重建，避免 GPU 用错 EOTF/矩阵。
+//!   视频入口（`_codec`）接受 `InputCodec::transfer_code()` + `matrix()`，支持全部输入解读。
 //! - **ABI 版本**：图片两个入口用 `_v2` / `_bcurve` 新符号；旧 DLL 缺符号 → 对应入口回退 CPU
 //!   （其它 GPU 入口不受影响），不会把旧签名参数当新签名误读。
 
@@ -58,6 +61,13 @@ use crate::models::Settings;
 ///                                       double rolloff, unsigned char* out);
 /// int   hdr_ffi_frame_submit_rolloff(int slot, const unsigned char* rgba, int mode,
 ///                                    const double* params, int nparams);
+/// int   hdr_ffi_reconstruct_transform16_rolloff_codec(const unsigned char* rgba, int w, int h,
+///                                    double exposure, double gamma, double rAdj, double gAdj, double bAdj,
+///                                    double peak, double rolloff, int transfer, const double* matrix9,
+///                                    unsigned char* out);
+/// int   hdr_ffi_frame_submit_rolloff_codec(int slot, const unsigned char* rgba, int mode,
+///                                    const double* params, int nparams, int transfer,
+///                                    const double* matrix9);
 /// ```
 
 #[cfg(feature = "gpu")]
@@ -136,6 +146,31 @@ pub mod bindings {
     type FrameSubmitFn = unsafe extern "C" fn(c_int, *const u8, c_int, *const f64, c_int) -> c_int;
     type FrameSubmitRolloffFn =
         unsafe extern "C" fn(c_int, *const u8, c_int, *const f64, c_int) -> c_int;
+    /// 视频逐帧 + 输入解读（codec）：在 rolloff 之后追加 transfer 编码与可空 3×3 矩阵。
+    type Reconstruct16RolloffCodecFn = unsafe extern "C" fn(
+        *const u8,
+        c_int,
+        c_int,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        c_int,
+        *const f64,
+        *mut u8,
+    ) -> c_int;
+    type FrameSubmitRolloffCodecFn = unsafe extern "C" fn(
+        c_int,
+        *const u8,
+        c_int,
+        *const f64,
+        c_int,
+        c_int,
+        *const f64,
+    ) -> c_int;
     type FrameWaitFn = unsafe extern "C" fn(c_int, *mut u8) -> c_int;
     type FrameReleaseFn = unsafe extern "C" fn(c_int);
 
@@ -166,6 +201,9 @@ pub mod bindings {
         frame_submit: FrameSubmitFn,
         /// 视频帧管线 B 曲线 + 滚降入口（可选，同上）
         frame_submit_rolloff: Option<FrameSubmitRolloffFn>,
+        /// 视频逐帧输入解读扩展（可选：旧 DLL 缺符号 → 视频 GPU 入口回退 CPU）
+        reconstruct_transform16_rolloff_codec: Option<Reconstruct16RolloffCodecFn>,
+        frame_submit_rolloff_codec: Option<FrameSubmitRolloffCodecFn>,
         frame_wait: FrameWaitFn,
         frame_release_fn: FrameReleaseFn,
     }
@@ -201,6 +239,10 @@ pub mod bindings {
             let frame_prepare = get(&lib, b"hdr_ffi_frame_prepare")?;
             let frame_submit = get(&lib, b"hdr_ffi_frame_submit")?;
             let frame_submit_rolloff = get(&lib, b"hdr_ffi_frame_submit_rolloff");
+            let reconstruct_transform16_rolloff_codec =
+                get(&lib, b"hdr_ffi_reconstruct_transform16_rolloff_codec");
+            let frame_submit_rolloff_codec =
+                get(&lib, b"hdr_ffi_frame_submit_rolloff_codec");
             let frame_wait = get(&lib, b"hdr_ffi_frame_wait")?;
             let frame_release_fn = get(&lib, b"hdr_ffi_frame_release")?;
             Some(Gpu {
@@ -220,6 +262,8 @@ pub mod bindings {
                 frame_prepare,
                 frame_submit,
                 frame_submit_rolloff,
+                reconstruct_transform16_rolloff_codec,
+                frame_submit_rolloff_codec,
                 frame_wait,
                 frame_release_fn,
             })
@@ -445,6 +489,60 @@ pub mod bindings {
             self.reconstruct_transform16_rolloff.is_some() && self.frame_submit_rolloff.is_some()
         }
 
+        /// 视频 GPU 输入解读扩展是否可用（B 曲线 + 滚降 + EOTF/色域矩阵）。
+        pub fn supports_video_rolloff_codec(&self) -> bool {
+            self.reconstruct_transform16_rolloff_codec.is_some()
+                && self.frame_submit_rolloff_codec.is_some()
+        }
+
+        /// 同步视频逐帧（带输入解读）：`transfer` 见 `InputCodec::transfer_code`，
+        /// `matrix9=None` 表示单位阵（BT.709 主色）。
+        #[allow(clippy::too_many_arguments)]
+        pub fn reconstruct_transform16_rolloff_codec(
+            &self,
+            rgba: &[u8],
+            w: u32,
+            h: u32,
+            exposure: f64,
+            gamma: f64,
+            r_adj: f64,
+            g_adj: f64,
+            b_adj: f64,
+            peak: f64,
+            rolloff: f64,
+            transfer: c_int,
+            matrix9: Option<&[f64; 9]>,
+            out: &mut [u8],
+        ) -> bool {
+            let Some(f) = self.reconstruct_transform16_rolloff_codec else {
+                return false;
+            };
+            if out.len() != w as usize * h as usize * 6 {
+                return false;
+            }
+            let mp = match matrix9 {
+                Some(m) => m.as_ptr(),
+                None => std::ptr::null(),
+            };
+            unsafe {
+                f(
+                    rgba.as_ptr(),
+                    w as c_int,
+                    h as c_int,
+                    exposure,
+                    gamma,
+                    r_adj,
+                    g_adj,
+                    b_adj,
+                    peak,
+                    rolloff,
+                    transfer,
+                    mp,
+                    out.as_mut_ptr(),
+                ) == 0
+            }
+        }
+
         // ---- 异步帧管线（视频逐帧） ----
 
         pub fn frame_prepare(&self, slot: c_int, w: c_int, h: c_int) -> bool {
@@ -464,6 +562,35 @@ pub mod bindings {
                     1,
                     params.as_ptr(),
                     params.len() as c_int,
+                ) == 0
+            }
+        }
+
+        /// 异步帧管线：B 曲线 + 滚降 + 输入解读（`transfer` + 可空 3×3 矩阵）。
+        pub fn frame_submit_rolloff_codec(
+            &self,
+            slot: c_int,
+            rgba: &[u8],
+            params: &[f64],
+            transfer: c_int,
+            matrix9: Option<&[f64; 9]>,
+        ) -> bool {
+            let Some(f) = self.frame_submit_rolloff_codec else {
+                return false;
+            };
+            let mp = match matrix9 {
+                Some(m) => m.as_ptr(),
+                None => std::ptr::null(),
+            };
+            unsafe {
+                f(
+                    slot,
+                    rgba.as_ptr(),
+                    1,
+                    params.as_ptr(),
+                    params.len() as c_int,
+                    transfer,
+                    mp,
                 ) == 0
             }
         }
@@ -497,6 +624,8 @@ pub struct FramePump {
     tx: Option<std::sync::mpsc::SyncSender<(usize, Vec<u8>)>>,
     pend: std::collections::VecDeque<(usize, usize)>, // (frame_idx, slot)
     slot_dims: [(u32, u32); MAX_FRAME_SLOTS],
+    /// 等待/提交失败的帧（frame_idx, 原因）——由 `take_failed` 取走，调用方决定中止或回退。
+    failed: Vec<(usize, String)>,
     next_slot: usize,
     slots: usize,
 }
@@ -512,8 +641,8 @@ impl FramePump {
     /// 默认 2 兼顾速度与内存（双缓冲），可显式调大。
     pub fn try_new(tx: std::sync::mpsc::SyncSender<(usize, Vec<u8>)>) -> Option<Self> {
         let g = gpu()?;
-        // 视频帧必须走 B 曲线 + 滚降；旧 DLL 缺新符号 → 整条视频 GPU 路径回退 CPU
-        if !g.supports_video_rolloff() {
+        // 视频帧走 B 曲线 + 滚降 + 输入解读（codec）；旧 DLL 缺新符号 → 整条视频 GPU 路径回退 CPU
+        if !g.supports_video_rolloff_codec() {
             return None;
         }
         let slots = std::env::var("HDRCONV_GPU_SLOTS")
@@ -526,6 +655,7 @@ impl FramePump {
             tx: Some(tx),
             pend: std::collections::VecDeque::new(),
             slot_dims: [(0, 0); MAX_FRAME_SLOTS],
+            failed: Vec::new(),
             next_slot: 0,
             slots,
         })
@@ -538,7 +668,7 @@ impl FramePump {
         }
     }
 
-    /// 等待某槽完成 → 含 P7 头的完整 PAM（编码器 pam_pipe 可读）。失败返回 None（帧丢弃）。
+    /// 等待某槽完成 → 含 P7 头的完整 PAM（编码器 pam_pipe 可读）。失败记入 `failed` 并返回 None。
     fn emit(&mut self, frame_idx: usize, slot: usize) -> Option<(usize, Vec<u8>)> {
         let (w, h) = self.slot_dims[slot];
         let mut px = vec![0u8; w as usize * h as usize * 6];
@@ -546,7 +676,12 @@ impl FramePump {
             // 与 CPU 路径一致：P7 头 + 16-bit 大端像素（← ultra_hdr::pam_with_pixels）
             Some((frame_idx, crate::ultra_hdr::pam_with_pixels(w, h, &px)))
         } else {
-            eprintln!("[gpu] frame_wait 失败（槽 {slot}），帧 {frame_idx} 丢弃");
+            let msg = format!(
+                "[gpu] frame_wait 失败（槽 {slot}，帧 {frame_idx}）：{}",
+                self.g.error_message()
+            );
+            eprintln!("{msg}");
+            self.failed.push((frame_idx, msg));
             None
         }
     }
@@ -563,6 +698,25 @@ impl FramePump {
         h: u32,
         params: &[f64],
     ) -> anyhow::Result<Vec<(usize, Vec<u8>)>> {
+        self.submit_codec(frame_idx, rgba, w, h, params, 0, None)
+    }
+
+    /// 提交一帧（异步，带输入解读）：`params` = `[曝光=peak, 伽马, R, G, B, peak, rolloff]`；
+    /// `transfer`/`matrix9` 见 `InputCodec::transfer_code` / `matrix`（None = 单位阵）。
+    ///
+    /// 单帧提交/等待失败不会中断整个泵：帧号与原因记入 `failed`（`take_failed` 读取），
+    /// 已完成的在途帧仍经返回值交还调用方。
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_codec(
+        &mut self,
+        frame_idx: usize,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        params: &[f64],
+        transfer: c_int,
+        matrix9: Option<&[f64; 9]>,
+    ) -> anyhow::Result<Vec<(usize, Vec<u8>)>> {
         let mut done = Vec::new();
         while self.pend.len() >= self.slots {
             if let Some((f, s)) = self.pend.pop_front() {
@@ -575,14 +729,25 @@ impl FramePump {
         self.next_slot += 1;
         self.ensure_slot(slot, w, h);
 
-        if !self.g.frame_submit_rolloff(slot as c_int, rgba, params) {
-            return Err(anyhow::anyhow!(
-                "[gpu] frame_submit_rolloff 失败：{}",
+        if !self
+            .g
+            .frame_submit_rolloff_codec(slot as c_int, rgba, params, transfer, matrix9)
+        {
+            let msg = format!(
+                "[gpu] frame_submit_rolloff_codec 失败（槽 {slot}，帧 {frame_idx}）：{}",
                 self.g.error_message()
-            ));
+            );
+            eprintln!("{msg}");
+            self.failed.push((frame_idx, msg));
+        } else {
+            self.pend.push_back((frame_idx, slot));
         }
-        self.pend.push_back((frame_idx, slot));
         Ok(done)
+    }
+
+    /// 取走自上次调用以来失败的帧（frame_idx, 原因）。
+    pub fn take_failed(&mut self) -> Vec<(usize, String)> {
+        std::mem::take(&mut self.failed)
     }
 
     /// 等待并返回所有在途帧（应在所有 worker 结束后调用，主线程锁外发送）。
@@ -886,6 +1051,67 @@ pub fn try_gpu_reconstruct_transform16_pixels(
     None
 }
 
+/// 视频逐帧（带输入解读）：按 `Settings` 的输入传递函数/色域（HLG/PQ/g22/g28/lin/sRGB 与 11 色域）
+/// 在 GPU 上完成 EOTF → 色域→709 → 明度 B 曲线 + 白点滚降 → 伽马 → 16-bit 大端像素。
+///
+/// 与 CPU `ultra_hdr::reconstruct_linear_hdr_transform` 同式（`InputCodec::from_settings`）。
+/// 旧 DLL 缺 `hdr_ffi_reconstruct_transform16_rolloff_codec` 符号时返回 None → 调用方回退 CPU。
+#[cfg(feature = "gpu")]
+pub fn try_gpu_reconstruct_transform16_pixels_codec(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    settings: &Settings,
+    peak: f64,
+) -> Option<Vec<u8>> {
+    if !gpu_enabled() {
+        return None;
+    }
+    let g = gpu()?;
+    if !g.supports_video_rolloff_codec() {
+        return None;
+    }
+    let codec = crate::colorspace::InputCodec::from_settings(settings);
+    let matrix = codec.matrix();
+    let exposure = peak.max(1e-6);
+    let norm_peak = peak.max(1e-6);
+    let rolloff = settings.rolloff.clamp(0.0, 1.0);
+    let mut out = vec![0u8; w as usize * h as usize * 6];
+    if g.reconstruct_transform16_rolloff_codec(
+        rgba,
+        w,
+        h,
+        exposure,
+        settings.gamma,
+        settings.rgb.red,
+        settings.rgb.green,
+        settings.rgb.blue,
+        norm_peak,
+        rolloff,
+        codec.transfer_code(),
+        matrix.as_ref(),
+        &mut out,
+    ) {
+        Some(out)
+    } else {
+        eprintln!(
+            "[gpu] reconstruct_transform16_rolloff_codec 失败：{}，回退 CPU",
+            g.error_message()
+        );
+        None
+    }
+}
+#[cfg(not(feature = "gpu"))]
+pub fn try_gpu_reconstruct_transform16_pixels_codec(
+    _rgba: &[u8],
+    _w: u32,
+    _h: u32,
+    _settings: &Settings,
+    _peak: f64,
+) -> Option<Vec<u8>> {
+    None
+}
+
 // ============================================================
 //  非 feature 构建的 FramePump stub（调用方无需条件编译）
 // ============================================================
@@ -907,6 +1133,22 @@ impl FramePump {
         _params: &[f64],
     ) -> anyhow::Result<Vec<(usize, Vec<u8>)>> {
         Err(anyhow::anyhow!("GPU 帧管线不可用（未启用 feature gpu）"))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_codec(
+        &mut self,
+        _frame_idx: usize,
+        _rgba: &[u8],
+        _w: u32,
+        _h: u32,
+        _params: &[f64],
+        _transfer: i32,
+        _matrix9: Option<&[f64; 9]>,
+    ) -> anyhow::Result<Vec<(usize, Vec<u8>)>> {
+        Err(anyhow::anyhow!("GPU 帧管线不可用（未启用 feature gpu）"))
+    }
+    pub fn take_failed(&mut self) -> Vec<(usize, String)> {
+        Vec::new()
     }
     pub fn flush(&mut self) -> Vec<(usize, Vec<u8>)> {
         Vec::new()

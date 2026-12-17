@@ -68,6 +68,219 @@ struct ServerState {
 type Shared = Arc<ServerState>;
 
 // ============================================================
+//  视频逐帧 GPU 帧泵服务（/video-frame）
+// ============================================================
+//
+// 此前 GPU 帧泵（FramePump）只接入了 `hdrconv video` CLI，Electron 走的 HTTP
+// `/video-frame` 逐个请求同步跑 CPU `reconstruct_linear_hdr_transform`：即使
+// `HDRCONV_GPU=1`，视频转换仍把 8 个核跑满。这里让 HTTP 端点共享一个后台帧泵线程：
+//   spawn_blocking 线程：读帧 → 提交 (rgba, 尺寸, 参数, 输入解读 codec) 到服务 → 等自己的 PAM
+//   服务线程：独占 FramePump，把提交排队、满槽逐出 / 静默后 flush 的成品按帧号回传
+// GPU 被禁用（未设 HDRCONV_GPU=1）、未编译 gpu feature、DLL 缺 codec 符号或单帧失败时，
+// 请求线程回退 CPU 重建，行为与旧版一致。`/status` 据此如实上报 method=cuda / cpu。
+
+struct GpuFrameJob {
+    id: usize,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    /// [exposure, gamma, rAdj, gAdj, bAdj, peak, rolloff]
+    params: [f64; 7],
+    transfer: i32,
+    matrix: [f64; 9],
+    reply: std::sync::mpsc::SyncSender<anyhow::Result<Vec<u8>>>,
+}
+
+struct GpuFrameService {
+    tx: Mutex<std::sync::mpsc::Sender<GpuFrameJob>>,
+    next_id: std::sync::atomic::AtomicUsize,
+}
+
+impl GpuFrameService {
+    /// 仅当 `HDRCONV_GPU=1` + gpu feature + DLL 可加载且含视频 codec 符号时启动。
+    fn start() -> Option<Self> {
+        if !crate::gpu::gpu_enabled() || !crate::gpu::gpu_available() {
+            return None;
+        }
+        // FramePump 需要 channel 发送端；本服务不用它回传（直接用 submit/flush 返回值），
+        // 给一个保活接收端避免发送端立即断开。
+        let (pump_tx, pump_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(1);
+        let pump = match crate::gpu::FramePump::try_new(pump_tx) {
+            Some(p) => p,
+            None => {
+                eprintln!("[gpu] /video-frame：GPU 帧泵不可用（DLL 缺 codec 符号或初始化失败），视频帧走 CPU");
+                return None;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<GpuFrameJob>();
+        let spawned = std::thread::Builder::new()
+            .name("gpu-frame-pump".into())
+            .spawn(move || {
+                // 让 pump 的发送端保持连通（当前实现回传走返回值；保留以防未来切到 channel）
+                let _pump_rx_guard = pump_rx;
+                gpu_frame_worker(pump, rx)
+            });
+        match spawned {
+            Ok(_handle) => {
+                eprintln!("[gpu] /video-frame：GPU 帧泵已启用（CUDA 异步管线）");
+                Some(Self {
+                    tx: Mutex::new(tx),
+                    next_id: std::sync::atomic::AtomicUsize::new(1),
+                })
+            }
+            Err(e) => {
+                eprintln!("[gpu] 启动 GPU 帧泵线程失败：{e}，视频帧回退 CPU");
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct(
+        &self,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        params: [f64; 7],
+        transfer: i32,
+        matrix: [f64; 9],
+    ) -> anyhow::Result<Vec<u8>> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let job = GpuFrameJob {
+            id,
+            rgba,
+            width,
+            height,
+            params,
+            transfer,
+            matrix,
+            reply: reply_tx,
+        };
+        self.tx
+            .lock()
+            .unwrap()
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("GPU 帧泵线程已退出"))?;
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .map_err(|e| anyhow::anyhow!("GPU 帧处理超时/中断: {e}"))?
+    }
+}
+
+/// 全局单例：首次 /video-frame 或 /status 时初始化。
+fn gpu_frame_service() -> Option<&'static GpuFrameService> {
+    static SERVICE: std::sync::OnceLock<Option<GpuFrameService>> = std::sync::OnceLock::new();
+    SERVICE.get_or_init(GpuFrameService::start).as_ref()
+}
+
+type GpuFrameReply = std::sync::mpsc::SyncSender<anyhow::Result<Vec<u8>>>;
+
+fn gpu_frame_dispatch_done(
+    replies: &mut HashMap<usize, GpuFrameReply>,
+    done: Vec<(usize, Vec<u8>)>,
+) {
+    for (id, pam) in done {
+        if let Some(reply) = replies.remove(&id) {
+            let _ = reply.send(Ok(pam));
+        }
+    }
+}
+
+fn gpu_frame_dispatch_failed(
+    pump: &mut crate::gpu::FramePump,
+    replies: &mut HashMap<usize, GpuFrameReply>,
+) {
+    for (id, msg) in pump.take_failed() {
+        if let Some(reply) = replies.remove(&id) {
+            let _ = reply.send(Err(anyhow::anyhow!(msg)));
+        }
+    }
+}
+
+fn gpu_frame_submit_job(
+    pump: &mut crate::gpu::FramePump,
+    replies: &mut HashMap<usize, GpuFrameReply>,
+    job: GpuFrameJob,
+) {
+    match pump.submit_codec(
+        job.id,
+        &job.rgba,
+        job.width,
+        job.height,
+        &job.params,
+        job.transfer,
+        Some(&job.matrix),
+    ) {
+        Ok(done) => {
+            gpu_frame_dispatch_done(replies, done);
+            replies.insert(job.id, job.reply);
+        }
+        Err(e) => {
+            let _ = job.reply.send(Err(e));
+        }
+    }
+}
+
+/// GPU 帧泵线程：独占 `FramePump`。请求不是严格同步的——把已入队的提交一并喂给泵，
+/// 满槽时由 `submit_codec` 逐出最早帧；短时间没有新提交后 flush 剩余在途帧。
+fn gpu_frame_worker(
+    mut pump: crate::gpu::FramePump,
+    rx: std::sync::mpsc::Receiver<GpuFrameJob>,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+    // 静默阈值：小于单帧 PNG 解码/HTTP 往返的量级，仅用于攒批与收尾（不阻塞吞吐）。
+    const IDLE_FLUSH: Duration = Duration::from_millis(3);
+    let mut replies: HashMap<usize, GpuFrameReply> = HashMap::new();
+
+    fn submit_batch(
+        pump: &mut crate::gpu::FramePump,
+        replies: &mut HashMap<usize, GpuFrameReply>,
+        first: GpuFrameJob,
+        rx: &std::sync::mpsc::Receiver<GpuFrameJob>,
+    ) {
+        gpu_frame_submit_job(pump, replies, first);
+        while let Ok(job) = rx.try_recv() {
+            gpu_frame_submit_job(pump, replies, job);
+        }
+        gpu_frame_dispatch_failed(pump, replies);
+    }
+
+    'outer: loop {
+        // 阻塞等首个任务；通道关闭（服务生命周期结束）则收尾退出。
+        let first = match rx.recv() {
+            Ok(j) => j,
+            Err(_) => break,
+        };
+        submit_batch(&mut pump, &mut replies, first, &rx);
+        while pump.pending() > 0 {
+            match rx.recv_timeout(IDLE_FLUSH) {
+                Ok(job) => submit_batch(&mut pump, &mut replies, job, &rx),
+                Err(RecvTimeoutError::Timeout) => {
+                    let done = pump.flush();
+                    gpu_frame_dispatch_done(&mut replies, done);
+                    gpu_frame_dispatch_failed(&mut pump, &mut replies);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let done = pump.flush();
+                    gpu_frame_dispatch_done(&mut replies, done);
+                    gpu_frame_dispatch_failed(&mut pump, &mut replies);
+                    break 'outer;
+                }
+            }
+        }
+    }
+    // 通道已关闭：确保无在途任务遗留。
+    let done = pump.flush();
+    gpu_frame_dispatch_done(&mut replies, done);
+    gpu_frame_dispatch_failed(&mut pump, &mut replies);
+    for (_, reply) in replies.drain() {
+        let _ = reply.send(Err(anyhow::anyhow!("GPU 帧泵已关闭")));
+    }
+}
+
+// ============================================================
 //  JSON 契约（← Models.kt 字段名逐一对齐）
 // ============================================================
 
@@ -317,13 +530,20 @@ async fn status(State(_st): State<Shared>) -> Json<serde_json::Value> {
         .map(|n| n.get())
         .unwrap_or(4);
     let capacity = (threads / 2 + 1).max(1);
+    // 与 /video-frame 实际可用路径一致：只有 GPU 帧泵真正就绪（feature + DLL + codec 符号 +
+    // HDRCONV_GPU=1）才上报 cuda；否则如实上报 cpu，前端徽标/提示不会误报。
+    let gpu_active = gpu_frame_service().is_some();
     Json(serde_json::json!({
-        "method": "cpu",
+        "method": if gpu_active { "cuda" } else { "cpu" },
         "threads": threads.to_string(),
         "capacity": capacity.to_string(),
         "active": 0,
-        "gpuName": "",
-        "message": format!("CPU 多线程（{threads} 核）"),
+        "gpuName": if gpu_active { "NVIDIA GPU (CUDA)" } else { "" },
+        "message": if gpu_active {
+            "CUDA 加速（GPU 帧泵 + 图片 CUDA 内核）".to_string()
+        } else {
+            format!("CPU 多线程（{threads} 核）")
+        },
     }))
 }
 
@@ -503,6 +723,49 @@ async fn video_frame(State(_st): State<Shared>, Json(req): Json<VideoFrameReq>) 
 
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
         let img = convert::read_image_rgba(&input)?;
+        // GPU 帧泵：仅当亮度域伽马为默认 1.0（GPU B 曲线内核的 tone_gain 固定 gamma=1.0；
+        // 非 1.0 时与 CPU/预览公式不同，必须走 CPU）且服务可用。
+        // 输入传递函数/色域（HLG/PQ/…、709/2020/P3/…）通过 codec 扩展原样交给 GPU。
+        if (settings.image_gamma - 1.0).abs() < 1e-12 {
+            if let Some(svc) = gpu_frame_service() {
+                let exposure = peak.max(1e-6);
+                let norm_peak = peak.max(1e-6);
+                let rolloff = settings.rolloff.clamp(0.0, 1.0);
+                let params = [
+                    exposure,
+                    settings.gamma,
+                    settings.rgb.red,
+                    settings.rgb.green,
+                    settings.rgb.blue,
+                    norm_peak,
+                    rolloff,
+                ];
+                let codec = colorspace::InputCodec::from_settings(&settings);
+                let transfer = codec.transfer_code();
+                let matrix = codec.matrix().unwrap_or([
+                    1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+                ]);
+                let (w, h) = (img.width, img.height);
+                match svc.reconstruct(img.pixels, w, h, params, transfer, matrix) {
+                    Ok(pam) => return Ok(pam),
+                    Err(e) => {
+                        // 单帧 GPU 失败（驱动/显存等）→ 重新读帧回退 CPU，不中断整段转换。
+                        eprintln!(
+                            "[gpu] /video-frame GPU 重建失败，回退 CPU（{}）: {e:#}",
+                            input.display()
+                        );
+                        let again = convert::read_image_rgba(&input)?;
+                        return ultra_hdr::reconstruct_linear_hdr_transform(
+                            &again.pixels,
+                            again.width,
+                            again.height,
+                            &settings,
+                            peak,
+                        );
+                    }
+                }
+            }
+        }
         // 视频逐帧统一单层色调映射（曝光=peak=峰值/白点；亮度 B 曲线 + settings.rolloff 滚降，
         // 无自动伽马；对应 JS 固定 transform 链路）
         ultra_hdr::reconstruct_linear_hdr_transform(

@@ -73,6 +73,100 @@ __global__ void kFrameTransform16Rolloff(const uchar4 *__restrict__ in, unsigned
     out[o + 5] = (unsigned char)(vb & 0xFF);
 }
 
+// ============================== 视频逐帧输入解读（codec）扩展 ==============================
+// 旧 kFrameTransform16Rolloff 固定按 sRGB/BT.709 解读。Electron 视频页的「内容信号」
+// 总会显式下发 inputTransfer（SDR 自动 → HLG）与 inputPrimaries，因此 GUI 链路此前只能
+// 回退 CPU。这里把 Rust `colorspace::eotf` + `InputCodec` 的输入解读搬进内核：
+//   transfer: 0=sRGB（含 rec709/rec2020_10/12 同式） 1=PQ 2=HLG 3=g22 4=g28 5=lin
+//   m0..m8: 输入色域 → BT.709 的 3x3 行主序矩阵（709 主色时为单位阵）
+// 之后仍走与 CPU `reconstruct_linear_hdr_transform` 完全相同的 B 曲线 + 伽马 + 归一链路。
+__device__ __forceinline__ double dFfiPqEotfD(double x)
+{
+    const double m1 = 1305.0 / 8192.0;
+    const double m2 = 2523.0 / 32.0;
+    const double c1 = 107.0 / 128.0;
+    const double c2 = 2413.0 / 128.0;
+    const double c3 = 2392.0 / 128.0;
+    double p = pow(x, 1.0 / m2);
+    double num = p - c1;
+    if (num < 0.0)
+        num = 0.0;
+    return pow(num / (c2 - c3 * p), 1.0 / m1);
+}
+
+__device__ __forceinline__ double dFfiHlgEotfD(double x)
+{
+    const double a = 0.17883277;
+    const double b = 1.0 - 4.0 * a;
+    const double c = 0.5 - a * log(4.0 * a);
+    if (x <= 0.5)
+        return x * x / 3.0;
+    return (exp((x - c) / a) + b) / 12.0;
+}
+
+__device__ __forceinline__ double dFfiInputEotfD(double x, int transfer)
+{
+    if (x < 0.0)
+        x = 0.0;
+    if (x > 1.0)
+        x = 1.0;
+    switch (transfer)
+    {
+    case 1:
+        return dFfiPqEotfD(x);
+    case 2:
+        return dFfiHlgEotfD(x);
+    case 3:
+        return pow(x, 2.2);
+    case 4:
+        return pow(x, 2.8);
+    case 5:
+        return x;
+    default:
+        return dSrgbToLinearD(x);
+    }
+}
+
+__global__ void kFrameTransform16RolloffCodec(const uchar4 *__restrict__ in, unsigned char *__restrict__ out,
+                                              int n, double exposure, double gamma,
+                                              double rAdj, double gAdj, double bAdj, double peak,
+                                              double rolloff, int transfer,
+                                              double m0, double m1, double m2,
+                                              double m3, double m4, double m5,
+                                              double m6, double m7, double m8)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    uchar4 p = in[i];
+    double er = dFfiInputEotfD(p.x / 255.0, transfer);
+    double eg = dFfiInputEotfD(p.y / 255.0, transfer);
+    double eb = dFfiInputEotfD(p.z / 255.0, transfer);
+    // 输入色域 → BT.709 线性（与 colorspace::InputCodec::to_linear 同序：先 EOTF 再矩阵）
+    double lr = (m0 * er + m1 * eg + m2 * eb) * rAdj;
+    double lg = (m3 * er + m4 * eg + m5 * eb) * gAdj;
+    double lb = (m6 * er + m7 * eg + m8 * eb) * bAdj;
+    double y = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+    double gain = (double)dToneGain((float)y, (float)exposure, (float)rolloff, 1.0f);
+    if (gain > exposure)
+        gain = exposure;
+    if (gain < 0.0)
+        gain = 0.0;
+    double r = pow(fmax(0.0, lr * gain), gamma);
+    double g = pow(fmax(0.0, lg * gain), gamma);
+    double b = pow(fmax(0.0, lb * gain), gamma);
+    int o = i * 6;
+    int vr = (int)llround(fmin(peak, fmax(0.0, r)) / peak * 65535.0);
+    int vg = (int)llround(fmin(peak, fmax(0.0, g)) / peak * 65535.0);
+    int vb = (int)llround(fmin(peak, fmax(0.0, b)) / peak * 65535.0);
+    out[o]     = (unsigned char)((vr >> 8) & 0xFF);
+    out[o + 1] = (unsigned char)(vr & 0xFF);
+    out[o + 2] = (unsigned char)((vg >> 8) & 0xFF);
+    out[o + 3] = (unsigned char)(vg & 0xFF);
+    out[o + 4] = (unsigned char)((vb >> 8) & 0xFF);
+    out[o + 5] = (unsigned char)(vb & 0xFF);
+}
+
 extern "C"
 {
     FFI_API void hdr_ffi_frame_release(int slot); // 前向声明（C 链接，与定义一致）
@@ -776,6 +870,54 @@ extern "C"
         return 0;
     }
 
+    // ---- 逐帧 B 曲线 + 白点滚降 + 输入解读（codec）----
+    // 与 Rust CPU `reconstruct_linear_hdr_transform`（InputCodec::from_settings + eotf + 矩阵）同式。
+    // transfer: 0=sRGB 1=PQ 2=HLG 3=g22 4=g28 5=lin；matrix9 可为 NULL（单位阵）。
+    FFI_API int hdr_ffi_reconstruct_transform16_rolloff_codec(
+        const unsigned char *rgba, int w, int h,
+        double exposure, double gamma, double rAdj, double gAdj, double bAdj,
+        double peak, double rolloff, int transfer, const double *matrix9,
+        unsigned char *out)
+    {
+        int n = w * h;
+        int blocks = numBlocks(n);
+        double m0 = 1.0, m1 = 0.0, m2 = 0.0, m3 = 0.0, m4 = 1.0, m5 = 0.0, m6 = 0.0, m7 = 0.0, m8 = 1.0;
+        if (matrix9)
+        {
+            m0 = matrix9[0]; m1 = matrix9[1]; m2 = matrix9[2];
+            m3 = matrix9[3]; m4 = matrix9[4]; m5 = matrix9[5];
+            m6 = matrix9[6]; m7 = matrix9[7]; m8 = matrix9[8];
+        }
+        uchar4 *dIn = nullptr;
+        unsigned char *dOut = nullptr;
+        cudaError_t e = cudaMalloc(&dIn, (size_t)n * 4);
+        if (e == cudaSuccess)
+            e = cudaMalloc(&dOut, (size_t)n * 6);
+        if (e == cudaSuccess)
+            e = cudaMemcpy(dIn, rgba, (size_t)n * 4, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess)
+        {
+            kFrameTransform16RolloffCodec<<<blocks, THREADS>>>(
+                dIn, dOut, n, exposure, gamma, rAdj, gAdj, bAdj, peak, rolloff, transfer,
+                m0, m1, m2, m3, m4, m5, m6, m7, m8);
+            e = cudaGetLastError();
+            if (e == cudaSuccess)
+                e = cudaDeviceSynchronize();
+        }
+        if (e == cudaSuccess)
+            e = cudaMemcpy(out, dOut, (size_t)n * 6, cudaMemcpyDeviceToHost);
+        if (dOut)
+            cudaFree(dOut);
+        if (dIn)
+            cudaFree(dIn);
+        if (e != cudaSuccess)
+        {
+            setFfiError(cudaGetErrorString(e));
+            return -3;
+        }
+        return 0;
+    }
+
     // ====================================================================
     // 异步帧管线（视频逐帧专用）：pinned 双缓冲 + 每槽 stream，
     // H2D / kernel / D2H 全异步 → 相邻帧拷贝与计算重叠（双缓冲/多槽流水）。
@@ -902,6 +1044,64 @@ extern "C"
             int blocks = numBlocks(n);
             kFrameTransform16Rolloff<<<blocks, THREADS, 0, s->stream>>>(
                 (uchar4 *)s->dIn, s->dOut, n, p[0], p[1], p[2], p[3], p[4], p[5], rolloff);
+            if (e == cudaSuccess)
+                e = cudaGetLastError();
+            if (e == cudaSuccess)
+                e = cudaMemcpyAsync(s->hOut, s->dOut, (size_t)n * 6, cudaMemcpyDeviceToHost, s->stream);
+        }
+        if (e != cudaSuccess)
+        {
+            setFfiError(cudaGetErrorString(e));
+            return -3;
+        }
+        return 0;
+    }
+
+    /** 提交一帧（异步，B 曲线 + 滚降 + 输入解读 codec）
+     *  p=[exposure, gamma, r,g,b, peak, rolloff]；transfer 同同步 codec 入口；
+     *  matrix9 可为 NULL（单位阵）。 */
+    FFI_API int hdr_ffi_frame_submit_rolloff_codec(int slot, const unsigned char *rgba, int mode,
+                                                   const double *p, int np, int transfer,
+                                                   const double *matrix9)
+    {
+        if (slot < 0 || slot >= ASYNC_SLOTS)
+        {
+            setFfiError("frame_submit_rolloff_codec: bad slot");
+            return -5;
+        }
+        AsyncSlot *s = &g_slots[slot];
+        if (!s->ready)
+        {
+            setFfiError("frame_submit_rolloff_codec: slot not prepared");
+            return -5;
+        }
+        if (mode != 1)
+        {
+            setFfiError("frame_submit_rolloff_codec: only transform16 supported (mode=1)");
+            return -4;
+        }
+        if (!p || np < 6)
+        {
+            setFfiError("frame_submit_rolloff_codec: params missing");
+            return -5;
+        }
+        double rolloff = np > 6 ? p[6] : 1.0;
+        double m0 = 1.0, m1 = 0.0, m2 = 0.0, m3 = 0.0, m4 = 1.0, m5 = 0.0, m6 = 0.0, m7 = 0.0, m8 = 1.0;
+        if (matrix9)
+        {
+            m0 = matrix9[0]; m1 = matrix9[1]; m2 = matrix9[2];
+            m3 = matrix9[3]; m4 = matrix9[4]; m5 = matrix9[5];
+            m6 = matrix9[6]; m7 = matrix9[7]; m8 = matrix9[8];
+        }
+        int n = s->n;
+        memcpy(s->hIn, rgba, (size_t)n * 4); // host copy into pinned（async H2D 需要 pinned 源）
+        cudaError_t e = cudaMemcpyAsync(s->dIn, s->hIn, (size_t)n * 4, cudaMemcpyHostToDevice, s->stream);
+        if (e == cudaSuccess)
+        {
+            int blocks = numBlocks(n);
+            kFrameTransform16RolloffCodec<<<blocks, THREADS, 0, s->stream>>>(
+                (uchar4 *)s->dIn, s->dOut, n, p[0], p[1], p[2], p[3], p[4], p[5], rolloff, transfer,
+                m0, m1, m2, m3, m4, m5, m6, m7, m8);
             if (e == cudaSuccess)
                 e = cudaGetLastError();
             if (e == cudaSuccess)
