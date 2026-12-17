@@ -56,6 +56,9 @@ pub struct EclipsaOptions {
     /// 与导出 `tone_target(lin, m=峰值/白点, rolloff)` 同式，否则动态 2094-50 预览
     /// 会把 SDR 源按「白点=峰值」估算，与滚降后的实际基带不一致。
     pub rolloff: f64,
+    /// 视频帧重建的亮度域伽马（settings.image_gamma，0.1~2，默认 1.0；仅 analyze 的 SDR 分支生效）。
+    /// 与导出 `tone_target(lin, m, rolloff, image_gamma)` 同式，保证窗口峰值估算与基带一致。
+    pub image_gamma: f64,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
 }
@@ -75,6 +78,7 @@ impl Default for EclipsaOptions {
             source_transfer: None,
             sdr_peak_nits: 1000.0,
             rolloff: 0.45,
+            image_gamma: 1.0,
             ffmpeg: PathBuf::from("backend/ffmpeg/ffmpeg.exe"),
             ffprobe: PathBuf::from("backend/ffmpeg/ffprobe.exe"),
         }
@@ -471,13 +475,14 @@ fn analyze_windows(input: &Path, opts: &EclipsaOptions) -> Result<AnalyzedWindow
             let sdr_peak = opts.sdr_peak_nits.max(1.0);
             let ref_white = opts.ref_white_nits.max(1.0);
             let rolloff = opts.rolloff.clamp(0.0, 1.0);
+            let image_gamma = opts.image_gamma.clamp(0.1, 2.0);
             let m = (sdr_peak / ref_white).max(1.0);
             // 模拟导出链路：SDR 线性 → 亮度 B 曲线（m=峰值/白点、白点按 rolloff 滚降）
             // → 尼特 = t × 参考白。与 `ultra_hdr::reconstruct_linear_hdr_transform` 同式；
             // 不能再用旧的 `线性 × 峰值`——那等价于「白点永远到峰值」，滚降后就高估了。
             Box::new(move |v| {
                 let lin = sdr_eotf((v / max_code).clamp(0.0, 1.0));
-                crate::ultra_hdr::tone_target(lin, m, rolloff, 1.0) * ref_white
+                crate::ultra_hdr::tone_target(lin, m, rolloff, image_gamma) * ref_white
             })
         }
         Some(SourceTransfer::Hlg) => {

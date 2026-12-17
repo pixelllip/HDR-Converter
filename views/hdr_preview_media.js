@@ -145,15 +145,18 @@ window.HdrPreviewMedia = (function () {
   }
 
   /* 视频亮度 B 曲线（与 Rust `ultra_hdr::tone_target` 同式）：
-   * `y` = SDR 白点归一线性明度、`m` = 曝光（峰值/白点）、`rolloff` = 白点滚降系数。
+   * `y` = SDR 白点归一线性明度、`m` = 曝光（峰值/白点）、`rolloff` = 白点滚降系数、
+   * `gamma` = 亮度域伽马（0.1~2，默认 1.0；与图片侧 image_gamma 同式，先做 y^γ，只改亮度不改色度）。
    * 中调抬升 + 白点 `1+(m-1)·rolloff` 滚降；m ≤ 1 恒等（只做定标）。
    * 导出 /video-frame 的帧重建与这里的预览必须同式，否则滚降滑块会预览/导出不一致。 */
   function toneSmoothstep(a, b, x) {
     const t = clamp((x - a) / (b - a), 0, 1)
     return t * t * (3 - 2 * t)
   }
-  function toneTarget(y, m, rolloff) {
+  function toneTarget(y, m, rolloff, gamma) {
     y = clamp01(y)
+    const g = clamp(isFinite(gamma) ? gamma : 1.0, 0.1, 2.0)
+    if (g !== 1.0) y = Math.pow(y, g)
     m = Math.max(1, m)
     if (m <= 1) return y
     const r = clamp(rolloff, 0, 1)
@@ -600,6 +603,7 @@ uniform float white_nits;   // 参考白（nits）：预览内部线性值的单
 uniform int tone_enabled;   // 视频亮度 B 曲线滚降（与导出 /video-frame 同式）
 uniform float tone_exposure; // B 曲线 m = 峰值/白点（曝光）
 uniform float tone_rolloff;  // 白点滚降系数 0..1
+uniform float tone_image_gamma; // 亮度域伽马 0.1..2（1=不变；与图片侧 image_gamma 同式）
 uniform float tone_norm;     // 内容定标增益（= content_gain）：反解出 SDR 白点归一的线性值
 uniform int ootf_enabled;   // HLG 内容端 OOTF 开关（仅显示模拟路径；PQ/HLG 呈现路径关闭以对齐导出）
 uniform int out_tf;   // 内容信号语义：0 = 普通预览 | 1 = PQ 呈现 | 2 = HLG 呈现
@@ -618,8 +622,8 @@ float toneSmooth(float a, float b, float x) {
   return t * t * (3.0 - 2.0 * t);
 }
 /* 视频亮度 B 曲线（与 Rust ultra_hdr::tone_target 同式；见 hdr_preview_media.js 的 JS 版） */
-float toneTarget(float y, float m, float rolloff) {
-  y = clamp(y, 0.0, 1.0);
+float toneTarget(float y, float m, float rolloff, float gamma) {
+  y = pow(clamp(y, 0.0, 1.0), clamp(gamma, 0.1, 2.0));
   m = max(m, 1.0);
   if (m <= 1.0) return y;
   float r = clamp(rolloff, 0.0, 1.0);
@@ -676,7 +680,7 @@ void main() {
   if (tone_enabled == 1) {
     vec3 rgb709 = primariesConvert(rgb, texture_primaries, kPrimariesSRGB);
     float y_pre = dot(rgb709, vec3(0.2126, 0.7152, 0.0722)) / max(tone_norm, 1e-6);
-    float t = toneTarget(y_pre, tone_exposure, tone_rolloff);
+    float t = toneTarget(y_pre, tone_exposure, tone_rolloff, tone_image_gamma);
     float gain = y_pre <= 0.0 ? 1.0 : t / y_pre;
     rgb *= gain / max(tone_norm, 1e-6);
   }
@@ -843,6 +847,7 @@ void main() {
       gl.uniform1i(uloc('tone_enabled'), st.toneEnabled ? 1 : 0)
       gl.uniform1f(uloc('tone_exposure'), st.toneExposure > 0 ? st.toneExposure : 1)
       gl.uniform1f(uloc('tone_rolloff'), st.toneRolloff)
+      gl.uniform1f(uloc('tone_image_gamma'), st.toneImageGamma)
       gl.uniform1f(uloc('tone_norm'), st.gain > 0 ? st.gain : 1)
       gl.uniform1i(uloc('ootf_enabled'), st.ootf ? 1 : 0)
       gl.uniform1i(uloc('out_tf'), st.outTf === 'pq' ? 1 : st.outTf === 'hlg' ? 2 : 0)
@@ -867,7 +872,8 @@ void main() {
                   agtmEnabled: false, agtmWindows: null, agtmGainSpace: '2020',
                   sdrGain: 1, whiteNits: 203, peakNits: 500, isHdr: false,
                   // 视频亮度 B 曲线滚降（与导出同式）：rolloff 0..1；toneEnabled=false 则关闭
-                  rolloff: 0.45, toneEnabled: true }
+                  // 亮度域伽马：与图片侧 image_gamma 同式（0.1~2，默认 1.0 不变）
+                  rolloff: 0.45, imageGamma: 1.0, toneEnabled: true }
   let currentState = null
 
   function buildState() {
@@ -905,6 +911,7 @@ void main() {
     //   tone_norm = 内容定标增益（= st.gain），用于从参考白单位反解出 SDR 白点归一线性值。
     st.toneEnabled = state.toneEnabled !== false
     st.toneRolloff = clamp(isFinite(state.rolloff) ? state.rolloff : 0.45, 0, 1)
+    st.toneImageGamma = clamp(isFinite(state.imageGamma) ? state.imageGamma : 1.0, 0.1, 2.0)
     const peakRef = state.peakNits > 0 ? state.peakNits : 500
     st.toneExposure = Math.max(1, peakRef / whiteRef)
     const n = state.lutN
@@ -952,7 +959,7 @@ void main() {
       // 视频亮度 B 曲线 + 白点滚降（与 GL 链 / Rust 导出同式，见 GLSL ③.2）
       const q = st.to709 ? matApply(st.to709, [lr, lg, lb]) : [lr, lg, lb]
       const yPre = (0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2]) / (st.gain > 0 ? st.gain : 1)
-      const t = toneTarget(yPre, st.toneExposure, st.toneRolloff)
+      const t = toneTarget(yPre, st.toneExposure, st.toneRolloff, st.toneImageGamma)
       const k = (yPre <= 0 ? 1 : t / yPre) / (st.gain > 0 ? st.gain : 1)
       lr *= k; lg *= k; lb *= k
     }
@@ -1346,6 +1353,8 @@ void main() {
       if (p && typeof p.peakNits === 'number' && isFinite(p.peakNits) && p.peakNits > 0) state.peakNits = p.peakNits
       // 视频亮度滚降：rolloff 0..1（与导出 /video-frame 同参数）；toneEnabled=false 可关（调试/对比）
       if (p && typeof p.rolloff === 'number' && isFinite(p.rolloff)) state.rolloff = clamp(p.rolloff, 0, 1)
+      // 亮度域伽马（与导出 imageGamma 同式；0.1~2，默认 1.0）
+      if (p && typeof p.imageGamma === 'number' && isFinite(p.imageGamma)) state.imageGamma = clamp(p.imageGamma, 0.1, 2.0)
       if (p && typeof p.toneEnabled === 'boolean') state.toneEnabled = p.toneEnabled
       if (p && typeof p.isHdr === 'boolean') state.isHdr = p.isHdr
       scheduleRender()

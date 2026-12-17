@@ -716,6 +716,59 @@ fn video_reconstruct_rolloff_controls_white_point() {
     assert!(lifted > 0.18, "中调应被抬升，实际 {lifted}");
 }
 
+/// 视频帧重建使用与图片侧相同的亮度域伽马（image_gamma）：只改中调亮度曲线形状，白端不动。
+#[test]
+fn video_reconstruct_uses_image_gamma_on_midtones() {
+    let mut base = Settings::default();
+    base.peak_nits = 500.0;
+    base.white_nits = 203.0;
+    base.gamma = 1.0; // 关掉逐通道伽马，只看 B 曲线内的 image_gamma
+    base.rolloff = 0.45;
+    base.rgb = hdrconv::models::RgbAdjustment {
+        red: 1.0,
+        green: 1.0,
+        blue: 1.0,
+    };
+    let gray = [128u8, 128, 128, 255];
+    let pixel_at = |ig: f64| -> (f64, f64, f64) {
+        let mut s = base.clone();
+        s.image_gamma = ig;
+        let pam = hdrconv::ultra_hdr::reconstruct_linear_hdr_transform(&gray, 1, 1, &s, 500.0 / 203.0)
+            .unwrap();
+        let off = pam
+            .windows(7)
+            .position(|w| w == b"ENDHDR\n")
+            .map(|p| p + 7)
+            .unwrap();
+        let ch = |i: usize| u16::from_be_bytes([pam[off + i * 2], pam[off + i * 2 + 1]]) as f64 / 65535.0;
+        (ch(0), ch(1), ch(2))
+    };
+    let (lo, _, _) = pixel_at(0.8);
+    let (mid, mid_g, mid_b) = pixel_at(1.0);
+    let (hi, _, _) = pixel_at(1.2);
+    assert!((mid - mid_g).abs() < 1e-12 && (mid - mid_b).abs() < 1e-12);
+    assert!(
+        lo > mid + 0.005 && hi < mid - 0.005,
+        "gamma<1 应提亮中调、gamma>1 应压暗中调：0.8={lo:.4} 1.0={mid:.4} 1.2={hi:.4}"
+    );
+    // 白端（y=1 → y^γ=1）不受 image_gamma 影响（此处看纯白输出）
+    let white = [255u8, 255, 255, 255];
+    let white_at = |ig: f64| -> u16 {
+        let mut s = base.clone();
+        s.image_gamma = ig;
+        let pam = hdrconv::ultra_hdr::reconstruct_linear_hdr_transform(&white, 1, 1, &s, 500.0 / 203.0)
+            .unwrap();
+        let off = pam
+            .windows(7)
+            .position(|w| w == b"ENDHDR\n")
+            .map(|p| p + 7)
+            .unwrap();
+        u16::from_be_bytes([pam[off], pam[off + 1]])
+    };
+    assert_eq!(white_at(0.8), white_at(1.0), "image_gamma 不应改变白端");
+    assert_eq!(white_at(1.2), white_at(1.0), "image_gamma 不应改变白端");
+}
+
 /// Kotlin 后端基准逐像素对照（png 输出，无损）。
 ///
 /// 前置：生成基准文件
@@ -1237,6 +1290,38 @@ fn gpu_cpu_parity() {
         gt.len()
     );
     assert!(maxd <= 64, "transform16 GPU/CPU 差异过大: max={maxd}");
+
+    // 3b) 视频逐帧 + 输入解读 codec（Electron GUI：SDR 自动 → HLG + BT.709；也覆盖 PQ 与色域矩阵）
+    let codec_cases: Vec<(&str, &str, &str)> = vec![
+        ("hlg+709", "hlg", "709"),
+        ("pq+709", "pq", "709"),
+        ("hlg+2020", "hlg", "2020"),
+        ("pq+2020", "pq", "2020"),
+        ("hlg+p3", "hlg", "p3"),
+        ("srgb+601", "srgb", "601"),
+        ("g22+470bg", "g22", "470bg"),
+        ("g28+2020", "g28", "2020"),
+        ("lin+470m", "lin", "470m"),
+        ("hlg+431", "hlg", "431"),
+        ("hlg+22", "hlg", "22"),
+        ("pq+xyz", "pq", "xyz"),
+    ];
+    for (name, transfer, primaries) in codec_cases {
+        let s = Settings {
+            input_transfer: Some(transfer.into()),
+            input_primaries: Some(primaries.into()),
+            ..Settings::default()
+        };
+        let ct = ultra_hdr::reconstruct_linear_hdr_transform(&img.pixels, w, h, &s, peak).unwrap();
+        let gt = gpu::try_gpu_reconstruct_transform16_pixels_codec(&img.pixels, w, h, &s, peak)
+            .unwrap_or_else(|| panic!("GPU codec transform16 应成功: {name}"));
+        let (ndiff, maxd) = diff_stats(&ct[pam_data_off(&ct)..], &gt);
+        println!(
+            "[gpu] transform16 codec {name}: {ndiff}/{} 字节不同, 最大差 {maxd}",
+            gt.len()
+        );
+        assert!(maxd <= 64, "transform16 codec {name} GPU/CPU 差异过大: max={maxd}");
+    }
 
     unsafe { std::env::remove_var("HDRCONV_GPU") };
 }

@@ -180,14 +180,36 @@
                 <input id="videoWhiteNits" type="number" min="80" max="400" step="1" value="203">
                 <div class="support">基于 BT.2408 规范，参考白默认值为 <b>203</b> 尼特。</div>
               </div>
+              <div class="field" id="imageGammaParam">
+                <label for="videoImageGamma">伽马（中调明暗）</label>
+                <div class="range-row"><input id="videoImageGamma" type="range" min="0.1" max="2" step="0.01" value="1"><input
+                    id="videoImageGammaValue" type="number" min="0.1" max="2" step="0.01" value="1.00" aria-label="视频伽马数值"></div>
+                <div class="support">与图片侧同一<b>亮度域伽马</b>：1=不变；&lt;1 提亮中调、&gt;1 压暗中调。只改亮度不改色度；白端由下面的亮度模式控制。<b>预览、导出基带与 Eclipsa 预分析共用</b>。</div>
+              </div>
+              <div class="field" id="videoBrightnessModeField">
+                <label>亮度模式</label>
+                <div class="seg mode-switch" id="videoBrightnessModeSeg" aria-label="视频亮度模式">
+                  <button type="button" class="seg-btn active" data-mode="rolloff">亮度滚降</button>
+                  <button type="button" class="seg-btn" data-mode="global">直接全局亮度</button>
+                </div>
+                <div class="support">「亮度滚降」按 0~1 比例给出白点位置（峰值变化时实际亮度按比例变化）；「直接全局亮度」直接填尼特（峰值变化时保持该亮度）。<b>切换时按当前实际亮度换算</b>，两者最终都归一到同一有效滚降系数，核心曲线不变。</div>
+              </div>
               <div class="field" id="rolloffParam">
                 <label for="videoRolloff">白点滚降系数</label>
-                <div class="range-row"><input id="videoRolloff" type="range" min="0" max="1" step="0.01"
-                    value="0.45"><input id="videoRolloffValue" type="number" min="0" max="1" step="0.01"
-                    value="0.45" aria-label="白点滚降系数数值"></div>
+                <div class="range-row"><input id="videoRolloff" type="range" min="0" max="1" step="0.001"
+                    value="0.45"><input id="videoRolloffValue" type="number" min="0" max="1" step="0.001"
+                    value="0.450" aria-label="白点滚降系数数值"></div>
                 <div class="support">1=白点完全提到峰值（无滚降），0=白点保持参考白；中调仍按亮度 B 曲线抬升。
                   与图片侧同一曲线，<b>预览与导出共用</b>。</div>
+                <div class="support"><b>实际基带全局亮度：<span id="videoRolloffActualBrightness">336.7</span> 尼特</b>（= 参考白 +（峰值 − 参考白）× 系数）</div>
               </div>
+              <div class="field" id="globalBrightnessParam" style="display:none">
+                <label for="videoGlobalBrightness">全局亮度（尼特）</label>
+                <div class="range-row"><input id="videoGlobalBrightness" type="range" min="203" max="500" step="1" value="225"><input
+                    id="videoGlobalBrightnessValue" type="number" min="203" max="500" step="1" value="225" aria-label="视频全局亮度数值"></div>
+                <div class="support"><b>直接填目标尼特（参考白~峰值）</b>，内部换算成原滚降系数：系数 =（全局亮度 − 参考白）/（峰值 − 参考白）。峰值/参考白变化时保持该尼特值（越界自动钳制）；预览、<code>/video-frame</code> 基带重建与 Eclipsa 预分析共用同一有效系数。</div>
+              </div>
+              <div class="support" id="videoBrightnessScopeNote">预览与导出共用同一有效滚降系数；Eclipsa 输出时这里显示的是基带全局亮度（逐窗动态映射前）。</div>
             </div>
           </div>
 
@@ -445,8 +467,17 @@
     const vHdrIntensity = document.getElementById('videoHdrIntensity')
     const vHdrIntensityValue = document.getElementById('videoHdrIntensityValue')
     const vWhiteNits = document.getElementById('videoWhiteNits')
+    const vImageGamma = document.getElementById('videoImageGamma')
+    const vImageGammaValue = document.getElementById('videoImageGammaValue')
+    const vBrightnessModeSeg = document.getElementById('videoBrightnessModeSeg')
+    const vRolloffParam = document.getElementById('rolloffParam')
+    const vGlobalBrightnessParam = document.getElementById('globalBrightnessParam')
     const vRolloff = document.getElementById('videoRolloff')
     const vRolloffValue = document.getElementById('videoRolloffValue')
+    const vRolloffActualBrightness = document.getElementById('videoRolloffActualBrightness')
+    const vBrightnessScopeNote = document.getElementById('videoBrightnessScopeNote')
+    const vGlobalBrightness = document.getElementById('videoGlobalBrightness')
+    const vGlobalBrightnessValue = document.getElementById('videoGlobalBrightnessValue')
     const vCrf = document.getElementById('videoCrf')
     const vCrfValue = document.getElementById('videoCrfValue')
     // 编码器由「编码格式」(videoCodecSelect) ×「加速方式」(videoAccelSelect) 组合而成，
@@ -498,6 +529,7 @@
     let vInputTransferLocked = false   // Eclipsa 时传函下拉进入 PQ/HLG 两选一
     let vInputTransferPrev = null      // 锁定前的下拉值（退出 Eclipsa 时恢复）
     let vEclipsaTf = 'pq'              // Eclipsa 下选定的输出传函（'pq' | 'hlg'）
+    let videoBrightnessMode = 'rolloff' // 'rolloff'（亮度滚降 0~1）| 'global'（直接全局亮度，尼特）
     let autoInputSignal = { tf: null, gamut: null, isHdr: false }   // isHdr: 源 ffprobe colorTransfer 是 smpte2084/arib-std-b67（真 HDR）？
     // ffprobe 的**原始**检测值（未兜底）。必须在默认为 HLG 之前存下来，否则文案无法区分
     // 「源真的是 HLG」和「源是 SDR、按 HLG 兜底解读」——这两个说法对用户意义完全不同。
@@ -606,8 +638,10 @@
         // 与导出链路 peak=峰值/白点 一致），避免 SDR 码值硬套 PQ/HLG 公式的假峰值
         transfer: 'auto',
         peakNits: parseInt((vHdrIntensity && vHdrIntensity.value), 10) || 500,
-        // 白点滚降：分析端按与导出帧重建相同的 B 曲线把 SDR 亮度换成显示尼特
+        // 有效滚降系数 r_eff（两种亮度模式统一归一）：分析端按与导出帧重建相同的 B 曲线把 SDR 亮度换成显示尼特
         rolloff: currentRolloff(),
+        // 亮度域伽马（与导出基带重建同式；改变 SDR 模拟基带中调亮度 → 窗口峰值需重算）
+        imageGamma: currentImageGamma(),
         outputPrimaries: inputPrimaries === 'p3' ? 'p3' : '2020',
         eclipsa: {
           windowScheme: (vWinScheme && vWinScheme.value) || 'scene',
@@ -675,7 +709,7 @@
       // 覆盖全部会影响分析结果的输入（含源文件），任一变化才需要重算
       return JSON.stringify([
         currentVideoPath, settings.whiteNits, settings.transfer, settings.peakNits,
-        settings.rolloff, settings.outputPrimaries,
+        settings.rolloff, settings.imageGamma, settings.outputPrimaries,
         settings.eclipsa.windowScheme, settings.eclipsa.uniformWindows,
         settings.eclipsa.sceneThreshold, settings.eclipsa.minWindowSec,
       ])
@@ -712,6 +746,8 @@
         setAgtmStatus('未启用')
       }
     })
+    applyVideoBrightnessModeUI()
+    syncVideoBrightnessControls()
     updateEclipsaPanel()
     const vBtnConvert = document.getElementById('btnConvertVideo')
     const vBtnCancel = document.getElementById('btnCancelVideo')
@@ -753,6 +789,104 @@
     function evToNits(ev, whiteNits) { return Math.round((whiteNits || 203) * Math.pow(2, ev)) }
     function clampNits(nits, min, max) { return Math.max(min, Math.min(max, Math.round(nits))) }
 
+    // ============================================================
+    //  视频亮度模式（与图片页同构，核心算法/后端均不改）：
+    //    'rolloff' = 旧白点滚降系数 0~1（固定比例；显示实际基带全局亮度）
+    //    'global'  = 直接全局亮度 G（尼特，[参考白, 峰值]；换算为有效 rolloff）
+    //  两种模式统一归一为有效系数 r_eff，分发给 /video-frame、analyze-eclipsa、预览与缓存键。
+    //  实际全局亮度 G = 参考白 + (峰值 - 参考白) × rolloff（基带白端，Eclipsa 动态映射前）。
+    // ============================================================
+    function videoWhiteNitsVal() { return parseInt(vWhiteNits.value, 10) || 203 }
+    function videoPeakNitsVal() {
+      return parseInt(vHdrIntensity.value, 10) || evToNits(1.30, videoWhiteNitsVal())
+    }
+    function videoRolloffParamVal() {
+      const v = vRolloff ? parseFloat(vRolloff.value) : 0.45
+      return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.45
+    }
+    // 亮度域伽马（与图片侧 image_gamma 同式；0.1~2，默认 1.0）：B 曲线内 y^γ，只改亮度不改色度
+    function currentImageGamma() {
+      const g = vImageGamma ? parseFloat(vImageGamma.value) : 1.0
+      return isFinite(g) ? Math.max(0.1, Math.min(2.0, g)) : 1.0
+    }
+    function videoRolloffText(r) { return (Math.round(r * 1000) / 1000).toFixed(3) }
+    function videoActualGlobalBrightnessNits() {
+      const white = videoWhiteNitsVal()
+      const peak = Math.max(white, videoPeakNitsVal())
+      return white + (peak - white) * videoRolloffParamVal()
+    }
+    function updateVideoRolloffReadout() {
+      if (!vRolloffActualBrightness) return
+      const n = videoActualGlobalBrightnessNits()
+      vRolloffActualBrightness.textContent = (Math.round(n * 10) / 10).toFixed(1)
+    }
+    function applyVideoBrightnessModeUI() {
+      if (vBrightnessModeSeg) {
+        vBrightnessModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
+          b.classList.toggle('active', b.dataset.mode === videoBrightnessMode)
+        })
+      }
+      if (vRolloffParam) vRolloffParam.style.display = videoBrightnessMode === 'rolloff' ? '' : 'none'
+      if (vGlobalBrightnessParam) vGlobalBrightnessParam.style.display = videoBrightnessMode === 'global' ? '' : 'none'
+    }
+    // 参考白/峰值变化：更新全局亮度模式边界并钳制 G；滚降模式只刷新实际亮度显示（不改 r）
+    function syncVideoBrightnessControls() {
+      if (!vGlobalBrightness) return
+      const min = videoWhiteNitsVal()
+      const max = Math.max(min, videoPeakNitsVal())
+      vGlobalBrightness.min = String(min)
+      vGlobalBrightness.max = String(max)
+      if (videoBrightnessMode === 'global') {
+        let g = parseFloat(vGlobalBrightness.value)
+        if (!isFinite(g)) g = 225
+        g = Math.max(min, Math.min(max, Math.round(g)))
+        vGlobalBrightness.value = String(g)
+        vGlobalBrightnessValue.value = String(g)
+      } else {
+        updateVideoRolloffReadout()
+      }
+    }
+    // 切换模式：按当前实际基带全局亮度连续换算到另一模式（预览/导出亮度不跳变）
+    function setVideoBrightnessMode(mode) {
+      const next = mode === 'global' ? 'global' : 'rolloff'
+      if (next === videoBrightnessMode) return
+      const white = videoWhiteNitsVal()
+      const peak = Math.max(white, videoPeakNitsVal())
+      if (next === 'global') {
+        const g = Math.max(white, Math.min(peak, Math.round(videoActualGlobalBrightnessNits())))
+        vGlobalBrightness.value = String(g)
+        vGlobalBrightnessValue.value = String(g)
+      } else {
+        let g = parseFloat(vGlobalBrightness.value)
+        if (!isFinite(g)) g = 225
+        g = Math.max(white, Math.min(peak, Math.round(g)))
+        const rRaw = peak > white ? Math.max(0, Math.min(1, (g - white) / (peak - white))) : 0
+        const r = Math.round(rRaw * 1000) / 1000
+        vRolloff.value = String(r)
+        vRolloffValue.value = videoRolloffText(r)
+      }
+      videoBrightnessMode = next
+      applyVideoBrightnessModeUI()
+      syncVideoBrightnessControls()
+      applyContentControls()
+      scheduleAgtmAnalysis()
+    }
+    // 显示口径提示：Eclipsa 动态映射前 / HLG 参考显示器口径 / PQ 绝对基带
+    function updateVideoBrightnessScopeNote(isEclipsa, outTf) {
+      if (!vBrightnessScopeNote) return
+      let msg
+      if (isEclipsa) {
+        msg = '当前 Eclipsa 输出：上面显示/填写的是<b>基带全局亮度（基带白端，ST 2094-50 逐窗动态映射前）</b>；最终屏幕亮度还取决于目标显示器 headroom 与播放器/显示端映射（ToneMap + 目标白亮度）。'
+      } else if (outTf === 'hlg') {
+        msg = '当前 HLG 输出：实际亮度按 <b>1000 nit 参考显示器</b>的基带口径；真实设备/播放器的 HLG 显示自适应可能带来观感差异。'
+      } else if (outTf === 'pq') {
+        msg = '当前 PQ 输出：实际亮度为<b>基带绝对亮度（尼特）</b>。'
+      } else {
+        msg = '预览与导出共用同一有效滚降系数；Eclipsa 输出时这里显示的是基带全局亮度（逐窗动态映射前）。'
+      }
+      vBrightnessScopeNote.innerHTML = msg
+    }
+
     // 暂停容器内所有 video（进入对比舞台前暂停 pane 播放）
     function pauseVideosIn(el) {
       if (!el) return
@@ -778,14 +912,15 @@
 
     // 滑块 ↔ 数值输入框双向联动（可拖可输入；输入越界自动钳制到滑块范围）
     // 2026：预览延迟到「松手/回车/失焦」；输入中只让滑块跟随、**不回写输入框**（可多位数输入）
-    function bindVSlider(id, valueId, livePreview = true) {
+    function bindVSlider(id, valueId, livePreview = true, digits) {
       const el = document.getElementById(id)
       const out = document.getElementById(valueId)
-      const render = () => { out.value = rangeValueText(el) }
+      const fmt = () => digits == null ? rangeValueText(el) : parseFloat(el.value).toFixed(digits)
+      const render = () => { out.value = fmt() }
       const commit = () => {
         const v = clampRangeValue(el, out.value)
         el.value = v === null ? el.value : v
-        out.value = rangeValueText(el)
+        out.value = fmt()
         if (livePreview) refreshVideoHdrFramePreview()
       }
       el.addEventListener('input', render)                    // 拖动中：只更新数值框
@@ -801,18 +936,49 @@
     bindVSlider('videoHdrIntensity', 'videoHdrIntensityValue')
     bindVSlider('videoCrf', 'videoCrfValue', false)        // 编码质量：不影响首帧预览
     bindVSlider('videoMaxWidth', 'videoMaxWidthValue', false) // 宽度上限：不影响首帧预览
-    // 白点滚降：拖动/输入即时进预览（不走 bindVSlider 的「松手才预览」——滚降曲线需要立刻可见）
-    bindVSlider('videoRolloff', 'videoRolloffValue', false)
+    // 亮度域伽马（中调明暗，0.1~2）：拖动/输入即时进预览、AGTM 预分析 (导出走 settings.imageGamma)
+    bindVSlider('videoImageGamma', 'videoImageGammaValue', false)
+    for (const el of [vImageGamma, vImageGammaValue]) {
+      if (!el) continue
+      el.addEventListener('input', () => {
+        applyContentControls()
+        scheduleAgtmAnalysis() // 伽马改变 SDR→HDR 基带亮度曲线 → Eclipsa 窗口峰值需重算
+      })
+    }
+    // 亮度滚降（0.001 精度）：拖动/输入即时进预览、AGTM 预分析与实际亮度显示
+    bindVSlider('videoRolloff', 'videoRolloffValue', false, 3)
+    // 直接全局亮度（尼特，整数）：拖动/输入即时进预览、AGTM 预分析；最终同样归一为有效 rolloff
+    bindVSlider('videoGlobalBrightness', 'videoGlobalBrightnessValue', false)
+    // 统一入口：当前有效滚降系数 r_eff（所有消费者只认它）
     function currentRolloff() {
-      const v = vRolloff ? parseFloat(vRolloff.value) : 0.45
-      return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.45
+      if (videoBrightnessMode !== 'global') return videoRolloffParamVal()
+      const white = videoWhiteNitsVal()
+      const peak = Math.max(white, videoPeakNitsVal())
+      let g = parseFloat(vGlobalBrightness.value)
+      if (!isFinite(g)) g = 225
+      g = Math.max(white, Math.min(peak, Math.round(g)))
+      if (!(peak > white)) return 0
+      return Math.max(0, Math.min(1, (g - white) / (peak - white)))
     }
     for (const el of [vRolloff, vRolloffValue]) {
       if (!el) continue
       el.addEventListener('input', () => {
         // 数值框输入时让滑块先跟随（bindVSlider 已处理越界），再统一刷新预览
+        updateVideoRolloffReadout()
         applyContentControls()
         scheduleAgtmAnalysis() // 滚降改变 SDR→HDR 的模拟峰值 → 动态 2094-50 需重算
+      })
+    }
+    for (const el of [vGlobalBrightness, vGlobalBrightnessValue]) {
+      if (!el) continue
+      el.addEventListener('input', () => {
+        applyContentControls()
+        scheduleAgtmAnalysis() // 直接全局亮度换算 r_eff → 基带帧与分析窗口同源
+      })
+    }
+    if (vBrightnessModeSeg) {
+      vBrightnessModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
+        b.addEventListener('click', () => setVideoBrightnessMode(b.dataset.mode))
       })
     }
 
@@ -826,8 +992,12 @@
     if (vInputPrimaries) vInputPrimaries.addEventListener('change', () => { applyContentControls(); updateContentSignalInfo(); scheduleAgtmAnalysis() })
     // 峰值亮度（预览渲染 + 导出 max-cll 同值）：拖动中即时生效
     if (vHdrIntensity) vHdrIntensity.addEventListener('input', () => {
+      syncVideoBrightnessControls() // 滚降模式刷新实际亮度；直接模式按 [参考白,峰值] 钳制并保持 G
       applyContentControls()
       scheduleAgtmAnalysis() // SDR 源模拟 HDR 峰值 = 该值，变更需重算
+    })
+    if (vHdrIntensityValue) vHdrIntensityValue.addEventListener('input', () => {
+      syncVideoBrightnessControls()
     })
 
     // 视频白点变化：峰值亮度滑块范围固定 400~1250 尼特（保持当前峰值不变，越界钳制；回车/失焦才应用+预览）
@@ -839,6 +1009,7 @@
       vHdrIntensity.max = String(1250)
       vHdrIntensity.value = String(next)
       vHdrIntensityValue.value = String(next)
+      syncVideoBrightnessControls()
     })
     vWhiteNits.addEventListener('change', () => {
       let white = parseInt(vWhiteNits.value, 10)
@@ -848,6 +1019,7 @@
       vHdrIntensity.max = String(1250)
       vHdrIntensity.value = String(next)
       vHdrIntensityValue.value = String(next)
+      syncVideoBrightnessControls()
       applyContentControls()   // 参考白进入 PQ/HLG 编码换算（white_nits）→ 必须重传预览
       refreshVideoHdrFramePreview()
       scheduleAgtmAnalysis() // 参考白变化影响 Hbaseline → 动态 2094-50 需重算
@@ -910,10 +1082,12 @@
       const sdrGain = peakNits / Math.max(1, whiteNits)
       // 亮度 B 曲线滚降（与导出 /video-frame 帧重建同参数：settings.rolloff）
       const rolloff = currentRolloff()
+      // 亮度域伽马（与导出 imageGamma 同式；B 曲线内 y^γ，只改亮度不改色度）
+      const imageGamma = currentImageGamma()
       // isHdr：源真 HDR（PQ/HLG）时走源原生 gain；SDR 源（即使 autoInputSignal.tf='hlg'）
       // 走 sdrGain 链路——这是导出端的"×peak/white"提升同步点，也是 Eclipsa 选 PQ/HLG
       // 切换能否真的产生观感差异的关键：SDR 源下，tf='hlg' 仍然要按 SDR 处理（不开 HLG OOTF）
-      window.HdrPreviewMedia.applyContent({ tf, gamut, dispPeak, outTf, sdrGain, whiteNits, peakNits, rolloff, isHdr: !!autoInputSignal.isHdr })
+      window.HdrPreviewMedia.applyContent({ tf, gamut, dispPeak, outTf, sdrGain, whiteNits, peakNits, rolloff, imageGamma, isHdr: !!autoInputSignal.isHdr })
       // SDR + PQ 警告（A1）：源是 SDR（autoInputSignal.tf 是 hlg/sdr/auto/空）且
       // 当前「输出传函」= pq 时点亮，不阻止（用户自主选择）。
       // 注：auto 状态（未加载视频）不显示警告——无意义的提示。
@@ -921,6 +1095,8 @@
         const isSdr = !autoInputSignal.tf || autoInputSignal.tf === 'hlg' || autoInputSignal.tf === 'sdr' || autoInputSignal.tf === 'auto'
         vSdrPqWarn.style.display = (isSdr && outTf === 'pq') ? '' : 'none'
       }
+      // 显示口径提示：Eclipsa 动态映射前基带 / HLG 参考显示器 / PQ 绝对基带
+      updateVideoBrightnessScopeNote(isEclipsa, outTf)
     }
     // ffprobe 色彩元数据 → 内容区 auto 检测
     // 规则：视频元数据给出 PQ/HLG → 用元数据；SDR 内容（含未识别传函）→ 默认按 HLG 解读
@@ -1074,13 +1250,16 @@
       const settings = {
         // 固定「逐帧单层色调映射」（「转换方式」参数已移除）：曝光 = 峰值/白点（=2^EV），不乘避免压暗 HDR
         hdrIntensity: peakNits / whiteNits,
-        // 伽马/RGB 通道已从视频侧移除（无调整需求）：固定默认 1.0 / 1:1:1
+        // 逐通道伽马/RGB 通道调整不启用：固定默认 1.0 / 1:1:1；亮度域伽马见下面 imageGamma
         gamma: 1.0,
+        // 亮度域伽马（与图片侧 image_gamma 同式，0.1~2，默认1.0）：B 曲线内只改亮度不改色度；
+        // 由 /video-frame 基带重建、analyze-eclipsa 预分析与预览共用
+        imageGamma: currentImageGamma(),
         rgbAdjustment: { red: 1.0, green: 1.0, blue: 1.0 },
         whiteNits,
         peakNits,
-        // 白点滚降系数 0..1：与图片侧同一亮度 B 曲线（中调抬升 + 白点滚降），
-        // 由 /video-frame 的帧重建消费；预览端 applyContent 传同一值（WYSIWYG）
+        // 有效滚降系数 r_eff（0..1）：亮度滚降模式直接取系数，直接全局亮度模式按 G 换算；
+        // 由 /video-frame 基带重建、analyze-eclipsa 与预览 applyContent 共用同一值（核心算法不改）
         rolloff: currentRolloff(),
         // 内容信号合并语义：传递函数/色域 同值用于 输入解读 + 输出编码（auto → ffprobe 检测值；
         // SDR 传函默认 HLG、色域默认 709）

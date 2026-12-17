@@ -109,7 +109,7 @@ declare namespace HdrIpc {
   interface ImageSettings {
     /** EV；= nitsToEv(peakNits, whiteNits) = log2(max(1,peakNits)/max(80,whiteNits))，未钳制（峰值/白点解耦后仍沿用该换算） */
     hdrIntensity: number
-    /** 亮度滚降模式发送的白点滚降系数 0–1（1=白点到峰值，0=白点不提亮）；与 globalBrightnessNits 二选一；视频链路仍用它 */
+    /** 亮度滚降模式发送的白点滚降系数 0–1（1=白点到峰值，0=白点不提亮）；与 globalBrightnessNits 二选一；视频页也把两模式归一为该字段发送 */
     rolloff?: number
     /**
      * 直接全局亮度模式发送：#globalBrightness，单位尼特，范围 [参考白, 峰值]；旧 rolloff 比例的绝对亮度写法：
@@ -294,17 +294,20 @@ declare namespace HdrIpc {
   interface VideoSettings {
     /** = peakNits / whiteNits（**不是** EV，与图片链路的 hdrIntensity 语义不同） */
     hdrIntensity: number
-    /** 字面量 1.0（video.html L1200 硬编码） */
+    /** 字面量 1.0（逐通道伽马不启用；亮度域伽马见 imageGamma） */
     gamma: number
+    /** 亮度域伽马 0.1–2（#videoImageGamma，默认 1.00）：与图片侧 image_gamma 同式，B 曲线内只改亮度不改色度；预览/导出/Eclipsa 预分析共用 */
+    imageGamma: number
     /** 字面量 { red: 1, green: 1, blue: 1 }（video.html L1201 硬编码） */
     rgbAdjustment: RgbAdjustment
     whiteNits: number
     peakNits: number
     /**
-     * 白点滚降系数 0–1（#videoRolloff，默认 0.45）：沿用旧图片侧同一亮度 B 曲线
+     * 有效滚降系数 r_eff 0–1（默认 0.45）：沿用同一亮度 B 曲线
      * （中调抬升 + 白点 `1+(m-1)·rolloff` 滚降，m=峰值/白点）。1=白点到峰值，0=白点保持参考白。
-     * 注意：图片侧 2026-11 已改「全局亮度（尼特）」，视频侧暂仍用 rolloff。
-     * `/video-frame` 帧重建与预览 `HdrPreviewMedia` 同参数（WYSIWYG）。
+     * 视频页「亮度滚降」模式直接取 0~1 系数；「直接全局亮度」模式填 G 尼特后
+     * 由 `currentRolloff() = (G-参考白)/(峰值-参考白)` 归一。`/video-frame` 基带重建、
+     * `analyze-eclipsa`、预览 `HdrPreviewMedia` 与 AGTM 缓存键共用同一 r_eff。
      */
     rolloff: number
     /** 已解析，不会是 'auto' */
@@ -331,8 +334,10 @@ declare namespace HdrIpc {
     whiteNits: number
     transfer: 'auto' | 'pq' | 'hlg' | 'sdr'
     peakNits: number
-    /** SDR 源模拟导出时的白点滚降系数（0–1，与视频帧重建同参；默认 0.45） */
+    /** SDR 源模拟导出时的有效滚降系数 r_eff（0–1，与视频帧重建同参；默认 0.45，直接模式按 G 换算） */
     rolloff: number
+    /** SDR 源模拟导出的亮度域伽马（0.1–2，默认 1.0；与视频帧重建 imageGamma 同参） */
+    imageGamma: number
     outputPrimaries: 'p3' | '2020'
     eclipsa: EclipsaSettings
   }
@@ -605,6 +610,8 @@ declare namespace HdrIpc {
     peakNits?: number
     /** 视频亮度 B 曲线白点滚降 0–1（与导出 /video-frame 同式）；缺省沿用上一次值 */
     rolloff?: number
+    /** 亮度域伽马 0.1–2（默认 1.0；与导出 /video-frame 的 imageGamma 同式）；缺省沿用上一次值 */
+    imageGamma?: number
     /** false = 关闭 B 曲线滚降（调试/对比用）；缺省 true */
     toneEnabled?: boolean
     isHdr?: boolean

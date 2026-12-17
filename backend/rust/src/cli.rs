@@ -222,6 +222,10 @@ pub struct AnalyzeEclipsaArgs {
     #[arg(long, default_value_t = 0.45)]
     pub rolloff: f64,
 
+    /// SDR 源模拟的亮度域伽马（0.1~2，默认 1.0；与导出视频帧重建的 imageGamma 共用；仅 transfer=sdr 生效）
+    #[arg(long, default_value_t = 1.0)]
+    pub image_gamma: f64,
+
     /// ffmpeg.exe 路径（默认自动探测 backend/ffmpeg/）
     #[arg(long)]
     pub ffmpeg: Option<PathBuf>,
@@ -269,6 +273,10 @@ pub struct VideoArgs {
     /// 与图片侧共用同一亮度 B 曲线（中调抬升 + 白点滚降）
     #[arg(long, default_value_t = 0.45)]
     pub rolloff: f64,
+
+    /// 亮度域伽马（中调明暗，0.1~2，默认 1.0）：与图片侧 image_gamma 同式，只改亮度不改色度
+    #[arg(long, default_value_t = 1.0)]
+    pub image_gamma: f64,
 
     /// 编码质量 CRF，默认 20
     #[arg(long, default_value_t = 20)]

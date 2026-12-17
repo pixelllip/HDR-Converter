@@ -12,7 +12,7 @@
   - **Rust 后端 `backend/rust/`**（hdrconv：CLI + `serve` HTTP 服务，端口自动选择，`HDR_BACKEND_PORT:xxxx` 输出），**当前唯一引擎**，负责图片/视频逐帧的 HDR 重建计算
   - ~~Kotlin 后端 `backend/kotlin/`~~：**已停止维护，归档到 `archive/kotlin-backend/`**（2026，原代码/构建脚本/jar 均保留在存档，可复现旧产物；运行不再使用）
   - ffmpeg 9.0 essentials（`backend/ffmpeg/`，含 libx265 / hevc_nvenc / zscale / cuvid）
-  - CUDA：`backend/cuda/`（图片链路 GPU 加速；**视频逐帧重建尚未 GPU 化，待办**）
+  - CUDA：`backend/cuda/`（图片链路 + 视频逐帧重建 GPU 加速；Electron `/video-frame` 与 CLI 均已接入 FramePump）
 - **开发模式热重载**：保存 `views/` 下文件或 `preload.js` 自动刷新窗口；**改 `main.js`/`video_converter.js` 需重启应用**；改 Rust 需 `cargo build --release`（backend/rust）重建 hdrconv.exe 后重启（或直接用 serve 人肉验证）
 
 ## 构建后端（重要——Rust 唯一引擎）
@@ -25,11 +25,11 @@
 
 - **逐帧单层色调映射（transform，与图片侧共用亮度 B 曲线）**：`/video-frame`（8 并发，帧内单线程）
   逐帧重建线性 HDR → 16-bit PAM → ffmpeg 编码。数学：线性化 → 明度 `y` →
-  `tone_gain(y, m=峰值/白点, rolloff)`（中调抬升 + 白点滚降，2026-11 接入；**m 固定为曝光，
+  `tone_gain(y, m=峰值/白点, rolloff, image_gamma)`（亮度域伽马 `y^γ` + 中调抬升 + 白点滚降，2026-11 接入；**m 固定为曝光，
   不按帧内最亮点锚定**——逐帧锚定会随内容明暗呼吸/闪烁）→ RGB × 增益 → 逐通道伽马 →
   Rec.2020/PQ；视频产物以 HDR10 元数据（mdcv/clli）承载，**不内嵌 ICC**。
   `rolloff`（0~1，默认 0.45）沿用旧图片侧同参：1=白点到峰值，0=白点保持参考白。
-  **注意（2026-11 后）图片页亮度参数有两种模式共存：「亮度滚降」（rolloff 0~1）与「直接全局亮度」（尼特）；后者换算回等效 rolloff，核心曲线与 y_max 锚定不变；视频侧仍直接用 rolloff。**
+  **注意（2026-11 后）图片页与视频页都提供两种模式共存：「亮度滚降」（rolloff 0~1）与「直接全局亮度」（尼特）；后者换算回等效 rolloff，核心曲线与 y_max 锚定不变。视频页统一归一到同一个有效 r_eff 再分发。**
 - **2026 决策：「转换方式」参数已从前端移除**，固定 transform；随后彻底清理：旧 gainmap（逐帧增益图 / Ultra HDR 式）
   的 JS/Rust/CUDA/测试/文档代码全部删除（图片侧 Ultra HDR JPEG 增益图不受影响，仍保留）。
 
@@ -97,6 +97,53 @@
   `node_modules\electron\dist\electron.exe tests\verify_image_brightness_modes_ui.js`（真实 image.html：模式切换显隐、
   默认滚降 0.45 显示实际 336.7 尼特、切换 G=round(336.65)=337、全局模式改峰值保持 G、参考白/范围钳制、
   切回滚降 r=(G-参考白)/(峰值-参考白) 保留 0.001、滚降模式改峰值/系数时实际亮度实时更新）。
+
+## 视频侧同步双模式亮度控制（2026-11，核心零改动）
+
+- **范围**：只改 `views/video.html`（与类型/文档/测试）；Rust、CUDA、`video_converter.js`、`main.js`、Eclipsa 注入与元数据算法全部未改。
+- **UI**：视频页「峰值亮度与参考白」新增 `#videoBrightnessModeSeg` 分段按钮（`rolloff` 默认 / `global`）。
+  - `rolloff`：显示 `#rolloffParam`（`#videoRolloff` step 0.001、`#videoRolloffValue` 三位小数，默认 0.450），
+    只读显示 `#videoRolloffActualBrightness` = **实际基带全局亮度** `G = 参考白 + (峰值-参考白)×rolloff` 尼特，随峰值/参考白实时更新。
+  - `global`：显示 `#globalBrightnessParam`（`#videoGlobalBrightness/#videoGlobalBrightnessValue` 整数尼特，范围 `[参考白,峰值]`），
+    绝对保持 G、越界钳制；初始 HTML 值225但首次切入按当前实际 G 重填。
+  - `setVideoBrightnessMode()` 按当前实际 G 连续换算（全局→滚降 r 显式四舍五入到0.001）；
+    `syncVideoBrightnessControls()` 在峰值/参考白变化时钳制全局模式或刷新滚降实际亮度；
+    峰值/参考白/模式/全局亮度的 input 事件均触发预览刷新，相关消费者另加 `scheduleAgtmAnalysis()`。
+  - `#videoBrightnessScopeNote` 由 `applyContentControls()` 内 `updateVideoBrightnessScopeNote(isEclipsa,outTf)` 更新口径：
+    Eclipsa 输出明确写“基带全局亮度（ST 2094-50 逐窗动态映射前）”；HLG 写 1000 nit 参考显示器口径；PQ 写基带绝对亮度。
+- **唯一出口 `currentRolloff()`**：rolloff 模式直接返回系数；global 模式 `r_eff=(G-参考白)/(峰值-参考白)`（峰值≤参考白返回0）。
+  四个消费者全部只认它：① 转换按钮内联 `settings.rolloff` → `/video-frame` 基带重建与导出；
+  ② `agtmAnalysisSettings().rolloff` → `main.js --rolloff` → `analyze-eclipsa` SDR 窗口预分析；
+  ③ `applyContentControls()` 的 `HdrPreviewMedia.applyContent({rolloff})` 实时预览；④ `agtmAnalysisKey(settings)` 含 effective rolloff（G/峰值变化触发重算）。
+  `settings.globalBrightnessNits` 不下发视频链路；后端已有字段保持不动。`attach-eclipsa` 不接收 r/G：
+  它对已编码基带测 YMAX → MaxCLL/Hbaseline 自动反映实际基带；`refWhiteNits` 仍取参考白 `whiteNits`，不改成 G。
+- **验证**：新增 `tests/verify_video_brightness_modes_ui.js`（headless Electron 加载真实 video.html：默认 r=.450/实际336.7、
+  切全局 G=337、G=225 时 r=22/297、峰值500→1000 保持 G225 且 r=22/797、白点300钳制 r=0、切回滚降 r=.214/实际449.8、
+  峰值1000→500 实际342.8、r=.5 实际400.0、currentRolloff==agtmAnalysisSettings.rolloff、缓存键随 r 变、Eclipsa 口径提示）。
+  既有 `verify_video_rolloff_preview.js` 更新步进断言为0.001后通过；后端 `verify_video_rolloff.js`/Rust 核心未改。
+
+## 视频侧补移植亮度域伽马（2026-11，imageGamma）
+
+- **遗漏修复**：图片页的「伽马（中调明暗）」`image_gamma` 未随亮度双模式同步到视频侧；现补上，语义与图片侧一致：
+  `tone_target` 先 `y^γ`（γ 钳制 0.1~2，默认 1.0）再走原 B 曲线，只改亮度不改色度；与旧逐通道 `settings.gamma` 分开
+  （视频 UI 的 `gamma` 仍固定 1.0，默认 imageGamma=1.0 时视频输出与原行为逐值一致）。
+- **Rust**：
+  - `ultra_hdr::reconstruct_linear_hdr_transform` 与 `video_direct_preview_rgba` 的 `tone_gain(..., settings.image_gamma)`；
+  - `EclipsaOptions.image_gamma`（默认1.0）+ `eclipsa.rs` SDR analyze 分支 `tone_target(lin,m,rolloff,image_gamma)`；
+  - CLI `analyze-eclipsa --image-gamma` 与 `video --image-gamma`；`VideoOptions.image_gamma`→`Settings.image_gamma`；
+  - 仅 `video.rs` CLI GPU 路径：旧 GPU 内核 tone_gain 固定 gamma=1.0，`image_gamma≠1` 时 `gpu_ok=false` 强制 CPU 回退
+    （默认1.0 时 GPU 行为与 parity 测试不变；Electron `/video-frame` 本来走 CPU）。
+- **JS**：
+  - `video_converter.js` 将 `settings.imageGamma`（缺省1.0，钳制0.1~2）随 `/video-frame` 的 `imageGamma` 下发；
+  - `main.js` analyze-eclipsa 透传 `--image-gamma`；
+  - `views/hdr_preview_media.js` GLSL/CPU 的 `toneTarget(y,m,rolloff,gamma)` 加 `y^γ`，新增 `tone_image_gamma` uniform/state.imageGamma，
+    `applyContent({imageGamma})` 接收；默认1.0。
+  - `views/video.html` 增 `#videoImageGamma/#videoImageGammaValue`（range/number 0.1~2 step0.01 默认1/`1.00`），
+    `currentImageGamma()`；`agtmAnalysisSettings()`、导出 settings、`applyContent` 全部带同一值；`agtmAnalysisKey` 增 `settings.imageGamma`；
+    input 事件即时刷新预览并 `scheduleAgtmAnalysis()`。
+- **验证**：Rust 新增 `video_reconstruct_uses_image_gamma_on_midtones`（0.8/1/1.2 中灰单调、白端不变）；cargo test 31 passed；
+  GPU parity 默认 gamma 仍通过。扩展 `tests/verify_video_brightness_modes_ui.js` 验证伽马 UI/当前值/AGTM设置/缓存键；
+  新增 `tests/verify_video_image_gamma_preview.js`（真实 WebGL2：中灰 0.8→209、1.0→173、1.2→139 灰阶，三通道一致）。
 
 ## 逐帧链路优化历程（本次核心工作）
 
@@ -373,14 +420,49 @@ ffmpeg 解码(-hwaccel cuda 尝试→软解回退) → PNG 帧(落盘 tmpDir)
   ⚠️ HDR 源（PQ/HLG 源）走同一 `exposure` 且 PAM=clamp(lr,0,1)，导出会大幅压暗（本管线以
   SDR→HDR 为主）；预览按同式对齐，若后续要支持 HDR 源直通需单独设计。
 
+## 视频逐帧 CUDA 真正生效（2026-12：Electron `/video-frame` 接入 FramePump + 输入解读 codec）
+
+- **问题**：`HDRCONV_GPU=1` 时图片走 GPU，但 Electron 视频转换（JS → HTTP `/video-frame`）仍在
+  `server.rs` 里逐帧同步调用 CPU `reconstruct_linear_hdr_transform`（8 并发帧 → 8 个核跑满）；
+  且 `/status` 恒返回 `method=cpu`。另有两个隐藏门槛：
+  (1) Electron 视频页总会下发非空 `inputTransfer`/`inputPrimaries`（SDR 自动 → `hlg` + `709`），
+  旧 GPU 内核固定 sRGB/BT.709，`gpu_ok` 直接否决；
+  (2) Electron 主进程从未给后端子进程设 `HDRCONV_GPU`。
+- **CUDA 新增符号（不改旧 ABI；旧 DLL 缺符号自动回退 CPU）**：
+  `hdr_ffi_reconstruct_transform16_rolloff_codec(rgba,w,h,exposure,gamma,r,g,b,peak,rolloff,transfer,matrix9,out)`、
+  `hdr_ffi_frame_submit_rolloff_codec(slot,rgba,mode,params,np,transfer,matrix9)`。
+  `transfer`: 0=sRGB（含 rec709/rec2020_10/12 同式，对应 `colorspace::eotf` 的 `_` 分支）1=PQ 2=HLG
+  3=g22 4=g28 5=lin；`matrix9` = `InputCodec::matrix()`（输入色域→709 行主序，NULL=单位阵）。
+  内核 `kFrameTransform16RolloffCodec` 在 `hdr_gpu_ffi.cu`，随后仍走同一 `dToneGain(gamma=1.0)` + 逐通道伽马 + 16-bit 大端。
+  **注意**：`image_gamma != 1.0` 时 GPU 内核的 tone_gain 固定 1.0 与 CPU 不同 → `video.rs` 与 server 均要求 `image_gamma≈1` 才走 GPU。
+- **Rust**：`gpu.rs` 识别新符号为 optional；`FramePump::try_new` 要求 codec 符号可用；
+  新增 `submit_codec(frame_idx,rgba,w,h,params,transfer,Option<&[f64;9]>)`；单帧 `frame_submit`/`frame_wait`
+  失败不再让整泵返回 Err，而是记入 `failed`，由 `take_failed()` 读取（CLI `video.rs` 收到即中止并报帧号）。
+  `colorspace::InputCodec::{transfer_code,matrix}` 导出 codec。
+- **server.rs**：新增进程级 `GpuFrameService`（后台 `gpu-frame-pump` 线程独占 `FramePump`）：
+  `spawn_blocking` 的 `/video-frame` 请求把 RGBA+参数提交到服务并等自己的 PAM；服务线程把已入队任务
+  批量喂给泵（满槽逐出，3ms 静默后 flush），按帧号回传；单帧 GPU 失败时请求线程重新读帧回退 CPU。
+  `/status` 仅在服务真正就绪（feature + DLL codec 符号 + `HDRCONV_GPU=1` + 线程启动成功）时返回
+  `method=cuda`，否则如实 `cpu`。`/video-frame` 支持 HLG/PQ/… 任意输入传递函数与输入色域矩阵。
+- **Electron**：`main.js` 启动 Rust 后端时默认注入 `HDRCONV_GPU=1`（显式 `HDRCONV_GPU=0` 可强制纯 CPU；
+  无 GPU/DLL/未编译 feature 时后端自动回退 CPU，不报错）。
+- **实测（本机 RTX 4060 Laptop，1080p 200 帧 nte_bg_input.mp4，编码器 nvenc，输入 HLG+709）**：
+  - 同一真实帧 CPU vs GPU `/video-frame`：6,220,800 个 16-bit 样本中仅 990 个差 1 LSB（最大差 1）。
+  - `gpu_cpu_parity` 新增 12 组 codec（hlg/pq/g22/g28/lin/srgb × 709/2020/p3/601/470bg/470m/431/22/xyz）：全部 0/41472 字节差。
+  - JS 全链路：后端 CPU 时间 **68.5s → 9.7s**（-86%），总耗时 **22.8s → 15.3s**；GPU 帧泵日志
+    `[gpu] /video-frame：GPU 帧泵已启用（CUDA 异步管线）`，`/status` 返回 `method=cuda`。
+  - ⚠️ 全链路 CPU 仍会被这些**非重建**环节占用（不是本端点回退 CPU）：编码器选 CPU x265/libaom；
+    nvenc 产物 coded_height 补边（1080→1088）后 `normalizeCodedHeight` 用 libx265 全核重编码（实测约占 6s）；
+    ffmpeg zscale 做线性→BT.2020/PQ 转换及 PNG 拆帧编解码。要彻底降低整机 CPU，需另行 GPU 化最终色彩转换/去补边。
+- **后续待办**：PNG 中间落盘（若改为 rawvideo 管道可省 PNG 编解码 CPU）；GPU 编码去补边不用 CPU x265；
+  以及把 `image_gamma`（亮度域伽马）也搬进 CUDA `dToneGain` 以取消 `image_gamma≈1` 门槛。
+
 ## 待办/未做
 
-- **视频逐帧 GPU 化的剩余缺口**：CUDA transform16 内核 + 异步帧管线（`FramePump`）已具备，`hdrconv video` CLI
-  可经 `HDRCONV_GPU=1` 走 GPU（4K 实测快 ~14×）；**Electron 链路（JS → HTTP /video-frame）仍走 CPU**，
-  未接入 GPU 泵，需在 server.rs 视频端点接入 FramePump 方能生效
+- ~~**视频逐帧 GPU 化的剩余缺口**：Electron `/video-frame` 未接入 FramePump~~ → **2026-12 已完成**（见上节）。
 - 图片批量转换信号量（`ConversionSemaphore.capacity = 核数/2+1`，8 核=5）：用户提过"加点工作量"，但分析后对 GPU 场景收益有限且有反效果风险，未动
 - 返回主页后显示后台转换进度（跨页共享状态）：讨论过，用户暂缓
-- PNG 帧落盘（解码中间产物）：若要彻底零中间落盘需把"解码→后端"也管道化，改动大，未做
+- PNG 帧落盘（解码中间产物）与 ffmpeg 滤镜/NVENC 补边归一化的 CPU 占用：彻底零 CPU 需把"解码→后端→最终色彩转换→编码"管道化或 GPU 化，改动大，未做
 
 ## 已完成（2026-09）
 

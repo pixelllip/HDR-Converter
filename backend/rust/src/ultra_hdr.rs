@@ -393,7 +393,11 @@ pub fn reconstruct_linear_hdr_transform(
         // 明度域增益（与图片 ICC / Ultra HDR 增益图共用 tone 曲线）；.min(exposure)
         // 与图片侧 `.min(tone_m)` 同义：中调不会被抬过曝光上限。
         let y = lum(r0, g0, b0);
-        let gain = tone_gain(y, exposure, rolloff, 1.0).min(exposure).max(0.0);
+        // 2026-11：与图片侧共用亮度域伽马（settings.image_gamma，默认 1.0 时与原行为逐值一致）；
+        // 只改变亮度曲线形状、不改变色度；后面的逐通道 gamma（legacy/CLI）默认 1.0。
+        let gain = tone_gain(y, exposure, rolloff, settings.image_gamma)
+            .min(exposure)
+            .max(0.0);
         let r = (r0 * gain).max(0.0).powf(gamma);
         let g = (g0 * gain).max(0.0).powf(gamma);
         let b = (b0 * gain).max(0.0).powf(gamma);
@@ -445,7 +449,9 @@ pub fn video_direct_preview_rgba(
         let g0 = lg * g_adj;
         let b0 = lb * b_adj;
         let y = lum(r0, g0, b0);
-        let gain = tone_gain(y, exposure, rolloff, 1.0).min(exposure).max(0.0);
+        let gain = tone_gain(y, exposure, rolloff, settings.image_gamma)
+            .min(exposure)
+            .max(0.0);
         // 与 PAM 路径同式：PAM 侧是 clamp(ch,0,peak)/peak，这里等价于 nits = ch*white_nits。
         let r = clamp((r0 * gain).max(0.0).powf(gamma), 0.0, norm_peak);
         let g = clamp((g0 * gain).max(0.0).powf(gamma), 0.0, norm_peak);

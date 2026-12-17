@@ -247,8 +247,9 @@ function httpBinary(port, method, route, body) {
  * 构建编码器参数。
  *
  * 重要澄清：编码器与「CUDA/GPU 加速」是两码事，二者相互独立——
- *  - 视频逐帧的 HDR 重建（单层色调映射）由 Rust 后端（/video-frame）完成：默认 CPU
- *    计算（靠帧级并发提速；可选 HDRCONV_GPU=1 走 CUDA transform16 内核）。
+ *  - 视频逐帧的 HDR 重建（单层色调映射）由 Rust 后端（/video-frame）完成：后端 GPU 可用时
+ *    走 CUDA 异步帧泵（FramePump + 输入解读 codec；Electron 默认以 HDRCONV_GPU=1 启动后端，
+ *    HDRCONV_GPU=0 可强制纯 CPU；无 GPU/DLL/旧 DLL 自动回退 CPU 帧级并发）。
  *    这一步与下面选哪个编码器无关。
  *  - 这里只是选择「收尾把重建好的帧压成 HEVC/AV1」的**编码器**，可独立在
  *    硬件编码（hevc_nvenc / av1_nvenc）与软件编码（libx265 / libaom-av1）之间选，
@@ -378,6 +379,9 @@ async function convertVideoFrames(inputPath, outputPath, settings, opts, onProgr
     const crf = settings.crf || 20
     const hdrIntensity = settings.hdrIntensity || 1.5
     const gamma = settings.gamma || 0.9
+    // 亮度域伽马（与图片侧 image_gamma 同式）：1=不变；仅在 B 曲线内改亮度曲线，不改色度
+    const imageGammaRaw = Number(settings.imageGamma)
+    const imageGamma = Number.isFinite(imageGammaRaw) ? Math.max(0.1, Math.min(2.0, imageGammaRaw)) : 1.0
     const fineTuneBrightness = settings.fineTuneBrightness != null ? settings.fineTuneBrightness : 1.0
     const rgbAdjustment = settings.rgbAdjustment || { red: 1.0, green: 1.0, blue: 1.0 }
     // 单一模式：逐帧单层色调映射（transform；旧逐帧增益图链路已移除）
@@ -461,8 +465,8 @@ async function convertVideoFrames(inputPath, outputPath, settings, opts, onProgr
     // 2) 编码器准备：管道化后 PAM 流不可重放，必须先探测编码器可用性再启动
     //    （首选编码器不可用时按降级链自动回退，避免启动后才失败导致无法回退）。
     //
-    //    编码器与「CUDA 加速」无关：逐帧 HDR 重建由 Rust 后端完成（默认 CPU，可选 GPU），
-    //    计算（「视频逐帧重建 CUDA 化」是待办，尚未实现），与这里选哪个编码器无关；
+    //    编码器与「CUDA 加速」无关：逐帧 HDR 重建由 Rust 后端完成（GPU 可用时已接入 CUDA
+    //    帧泵，否则回退 CPU），与这里选哪个编码器无关；
     //    编码器只是收尾压片方案，可在 HEVC/AV1、硬编/软编之间独立选择。
     //    默认偏好 x265（HEVC 软件，coded==visible 无黑边补边问题）；nvenc 为快但会
     //    按 32 对齐补边需归一，故不作为默认。
@@ -607,6 +611,7 @@ async function convertVideoFrames(inputPath, outputPath, settings, opts, onProgr
             settings: {
                 hdrIntensity, gamma, fineTuneBrightness, rgbAdjustment, outputFormat: 'jpg',
                 rolloff, // 亮度 B 曲线白点滚降（0..1；与图片侧共用容器参数）
+                imageGamma, // 亮度域伽马（0.1..2，默认1.0；与图片侧同式，亮度曲线内生效）
                 inputTransfer, inputPrimaries, // P1：输入信号解读（null=默认 sRGB/709）
             },
             peak,

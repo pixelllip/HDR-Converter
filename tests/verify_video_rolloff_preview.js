@@ -58,7 +58,7 @@ app.whenReady().then(async () => {
     const el = document.getElementById('videoRolloff')
     return el ? { value: el.value, min: el.min, max: el.max, step: el.step } : null
   })()`)
-  check(!!slider && slider.value === '0.45' && slider.min === '0' && slider.max === '1',
+  check(!!slider && slider.value === '0.45' && slider.min === '0' && slider.max === '1' && slider.step === '0.001',
     '视频页存在「白点滚降系数」滑块', JSON.stringify(slider))
 
   const src = 'file:///' + FRAME_MP4.replace(/\\/g, '/').replace(/^\//, '')

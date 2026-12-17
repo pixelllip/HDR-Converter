@@ -5,7 +5,7 @@ SDR 图片 / 视频 → HDR 的 Windows 桌面转换工具。
 - **图片**：HDR PNG（Rec.2020/PQ + ICC）、HDR JPEG（ICC 增益）、**Ultra HDR JPEG**（增益图双 JPEG，Android/Chrome 可解析）
 - **视频**：SDR → **HDR10 / HLG MP4**（HEVC / AV1，10-bit；输出传递函数/色域跟随「内容信号」），并可选附加 **Eclipsa（ST 2094-50 动态元数据，基带传函锁定 PQ/HLG 两选一，色域可选 P3/BT.2020）**
 - 后端为 **Rust（hdrconv，唯一引擎）**；Kotlin JVM 后端已停止维护并归档（`archive/kotlin-backend/`）
-- 全程可选 **CUDA GPU 加速**（图片 ICC 链路与增益图、视频逐帧 16-bit 重建（仅 `hdrconv video` CLI 链路）/ NVDEC 解码 / NVENC 编码），不可用时自动回退 CPU
+- 全程可选 **CUDA GPU 加速**（图片 ICC 链路与增益图、视频逐帧 16-bit 重建（CLI 与 Electron `/video-frame` 均已接入 CUDA 帧泵）/ NVDEC 解码 / NVENC 编码），不可用时自动回退 CPU
 
 Copyright © 2026 pixelllip — Apache License 2.0。部分第三方组件声明见仓库 `main` 分支的 `LICENSE` / `NOTICE` 文件。
 
@@ -57,11 +57,11 @@ Rust 引擎通过 stdout 打印端口行 `HDR_BACKEND_PORT:<port>`，主进程�
 | **HDR JPEG（jpg_icc）** | 同上（输出色域可选） | JPEG + APP2 `ICC_PROFILE` |
 | **Ultra HDR JPEG（jpg）** | 主图=原始输入像素（原汤化原食：按检测到的输入色彩空间标对应 ICC，不默认转 P3），增益图=同一 B 曲线（中调抬升 + 白点滚降）+ 局部镜面高光推到峰值 | 双 JPEG + XMP（GContainer/hdrgm）+ MPF 多图索引 + ICC |
 
-单张 / 批量（并发 = 核心数/2+1）/ 实时预览均可用；峰值亮度、参考白、**亮度模式（「亮度滚降」0~1 比例 /「直接全局亮度」尼特，二者共存可切换；ICC 与 Ultra HDR 共用）**、伽马、ICC 输出色域（BT.2020 / Display P3 / sRGB）由界面设置；EXIF Orientation 自动转正。实际全局亮度 `G = 参考白 + (峰值 − 参考白) × rolloff`：滚降模式按比例生效并实时显示实际 G（尼特，只读）；直接全局亮度模式直接填 G（参考白~峰值，越界钳制），切换模式时按当前实际 G 连续换算。后端最终都换算回原 `rolloff` 后交给原有 B 曲线（`y_max` 峰值锚定、局部镜面高光算法均不改）。视频侧仍用「白点滚降系数」。
+单张 / 批量（并发 = 核心数/2+1）/ 实时预览均可用；峰值亮度、参考白、**亮度模式（「亮度滚降」0~1 比例 /「直接全局亮度」尼特，二者共存可切换；ICC 与 Ultra HDR 共用）**、伽马、ICC 输出色域（BT.2020 / Display P3 / sRGB）由界面设置；EXIF Orientation 自动转正。实际全局亮度 `G = 参考白 + (峰值 − 参考白) × rolloff`：滚降模式按比例生效并实时显示实际 G（尼特，只读）；直接全局亮度模式直接填 G（参考白~峰值，越界钳制），切换模式时按当前实际 G 连续换算。后端最终都换算回原 `rolloff` 后交给原有 B 曲线（`y_max` 峰值锚定、局部镜面高光算法均不改）。视频侧同样提供这两种亮度模式（见下）。
 
 ### 视频
 
-逐帧重建（单一模式：单层色调映射——线性化 → 明度 B 曲线（中调抬升 + 白点按 **滚降系数** 滚降）→ 逐通道伽马 → Rec.2020/PQ；视频侧仍用「白点滚降系数」，图片侧可选亮度滚降/直接全局亮度；预览与导出共用；视频产物以 HDR10 元数据（mdcv/clli）承载，不内嵌 ICC；「转换方式」参数与旧逐帧增益图（Ultra HDR 式）链路均已移除，2026）：
+逐帧重建（单一模式：单层色调映射——线性化 → 明度 B 曲线（**亮度域伽马 `imageGamma`：先 `y^γ`，只改亮度不改色度**；中调抬升 + 白点按 **有效滚降系数 r_eff** 滚降）→ 逐通道伽马（固定 gamma=1.0）→ Rec.2020/PQ 或 HLG；视频页与图片页同构提供「亮度滚降」/「直接全局亮度」双模式：滚降模式显示实际基带全局亮度 `G = 参考白 + (峰值 − 参考白) × rolloff`（尼特，随峰值/参考白更新），直接模式填 `G∈[参考白, 峰值]` 并由 `r_eff = (G − 参考白)/(峰值 − 参考白)` 归一；`r_eff` 与 `imageGamma` 分发给 `/video-frame` 基带重建、`analyze-eclipsa` 预分析（`--rolloff` / `--image-gamma`）、`HdrPreviewMedia` 实时预览（`rolloff`/`imageGamma`）与 AGTM 缓存键；B 曲线本身与局部高光/元数据算法均不改，默认 `imageGamma=1.0` 时视频输出与原行为逐值一致；视频产物以 HDR10 元数据（mdcv/clli）承载，不内嵌 ICC；「转换方式」参数与旧逐帧增益图（Ultra HDR 式）链路均已移除，2026）：
 
 ```
 解码（NVDEC CUDA 优先 → CPU 回退）→ PNG 帧
@@ -71,7 +71,7 @@ Rust 引擎通过 stdout 打印端口行 `HDR_BACKEND_PORT:<port>`，主进程�
 → NVENC 编码高度归一 → 合并原音频 → 注入 mdcv/clli 容器盒 → HDR10/HLG MP4
 ```
 
-**Eclipsa（ST 2094-50 动态元数据，可选）**：在完成的 HDR10 MP4 上做文件级后处理——`signalstats` 逐帧 YMAX → 按基带传函换算亮度（PQ → PQ EOTF；HLG → HLG EOTF+OOTF）→ 场景切分窗（scene/uniform，镜头切阈值/最小窗时长可调）→ 每窗 MaxCLL/Hbaseline → 参考白配方载荷 → 注入 T.35 动态元数据（HEVC Annex B 按 AUD 插 Prefix_SEI；AV1 帧尾插 metadata OBU）→ remux 回 MP4。由主进程 spawn `hdrconv.exe attach-eclipsa` 执行（独立后处理，与编码引擎无关）；**前端锁定「传递函数」为 PQ / HLG 两选一（= Eclipsa 基带传函，分析端按所选基带换算亮度，其余传函回退 PQ），色域可选 P3 / BT.2020（其余回退 BT.2020）**——元数据增益应用空间随输出色域声明（P3 走通用分支 chromaticities_mode=1，BT.2020 走紧凑 C.3.8 配方），支持 HEVC/AV1，失败自动回退 HDR10。导出前可先用 `analyze-eclipsa` 对素材做逐窗预分析（为预览端动态 2094-50 渲染预生成窗口表）。
+**Eclipsa（ST 2094-50 动态元数据，可选）**：在完成的 HDR10 MP4 上做文件级后处理——`signalstats` 逐帧 YMAX → 按基带传函换算亮度（PQ → PQ EOTF；HLG → HLG EOTF+OOTF，按 1000 nit 参考显示器口径）→ 场景切分窗（scene/uniform，镜头切阈值/最小窗时长可调）→ 每窗 MaxCLL/Hbaseline → 参考白配方载荷 → 注入 T.35 动态元数据（HEVC Annex B 按 AUD 插 Prefix_SEI；AV1 帧尾插 metadata OBU）→ remux 回 MP4。由主进程 spawn `hdrconv.exe attach-eclipsa` 执行（独立后处理，与编码引擎无关）；**前端锁定「传递函数」为 PQ / HLG 两选一（= Eclipsa 基带传函，分析端按所选基带换算亮度，其余传函回退 PQ），色域可选 P3 / BT.2020（其余回退 BT.2020）**——元数据增益应用空间随输出色域声明（P3 走通用分支 chromaticities_mode=1，BT.2020 走紧凑 C.3.8 配方），支持 HEVC/AV1，失败自动回退 HDR10。导出前可先用 `analyze-eclipsa` 对素材做逐窗预分析（为预览端动态 2094-50 渲染预生成窗口表）。视频页的「全局亮度」是**基带白端（逐窗动态映射前）**，`HdrReferenceWhite` 仍单独取参考白（默认 203，不改成 G）；最终屏幕亮度还受各显示器 `H_target` 与目标白亮度影响。
 
 ---
 
@@ -80,11 +80,11 @@ Rust 引擎通过 stdout 打印端口行 `HDR_BACKEND_PORT:<port>`，主进程�
 | 环节 | 实现 |
 |---|---|
 | 图片 Rec.2020/PQ 变换（B 曲线 + 输出色域 + Oklab 色域拓展）、增益图（B 曲线 + 局部镜面高光） | Rust FFI（`_v2` / `_bcurve` 内核；色域拓展查表由 Rust 预计算后上传）；4K 实测 ICC 471→33ms（14.4×）、增益图 1099→202ms（5.4×） |
-| 视频帧重建（16-bit PAM 单层色调映射 + 亮度滚降） | Rust FFI 异步帧管线（`FramePump`：pinned 双缓冲 + 多槽 stream，`HDRCONV_GPU_SLOTS` 可调；新符号 `hdr_ffi_*_rolloff`）；**仅 `hdrconv video` CLI 链路接入，Electron（/video-frame）仍走 CPU** |
+| 视频帧重建（16-bit PAM 单层色调映射 + 亮度滚降） | Rust FFI 异步帧管线（`FramePump`：pinned 双缓冲 + 多槽 stream，`HDRCONV_GPU_SLOTS` 可调；`hdr_ffi_*_rolloff_codec` 支持 HLG/PQ/g22/g28/lin/sRGB 输入传递函数与输入色域→709 矩阵）；`hdrconv video` CLI 与 Electron `/video-frame` 共用 GPU 帧泵，`/status` 如实上报 `method=cuda` |
 | 视频解码 | ffmpeg NVDEC（`-hwaccel cuda`，失败回退软解） |
 | 视频编码 | NVENC（`hevc_nvenc` / `av1_nvenc`） |
 
-Rust GPU 需 `cargo build --features gpu` 且 `HDRCONV_GPU=1`；内核为 float32，与 CPU float64 逐位对齐契约略有 ±1（8-bit）/ 数十（16-bit）级差异。
+Rust GPU 需 `cargo build --features gpu` 且 `HDRCONV_GPU=1`（Electron 主进程启动后端时默认注入 `=1`，设 `HDRCONV_GPU=0` 可强制纯 CPU）；内核为 float32/double 混合，与 CPU float64 逐位对齐契约在图片 8-bit 上略有 ±1 差异，视频 codec 内核实测 16-bit 最大差 1 LSB。
 
 ---
 
