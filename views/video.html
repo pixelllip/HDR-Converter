@@ -1189,11 +1189,13 @@
       if (p) loadVideoFile(p)
     })
     document.getElementById('btnBrowseVideoOutput').addEventListener('click', async () => {
-      const def = currentVideoPath ? currentVideoPath.replace(/\.[^.]+$/, '') : 'hdr_output'
+      // 默认名带 .mp4：保存框的过滤器与最终产物都是 MP4
+      const def = currentVideoPath ? currentVideoPath.replace(/\.[^.]+$/, '') + '.mp4' : 'hdr_output.mp4'
       const p = await api.selectOutputVideo(def)
       if (p) {
-        vOutputPath.value = p
-        currentVideoOutput = p
+        const outPath = /\.[^.\\/]+$/.test(p) ? p.replace(/\.[^.\\/]+$/, '.mp4') : p + '.mp4'
+        vOutputPath.value = outPath
+        currentVideoOutput = outPath
         vOutputUserSet = true
       }
     })

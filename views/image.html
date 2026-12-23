@@ -535,11 +535,22 @@
       return (ext === 'png') ? 'png' : 'jpg'
     }
 
+    // 当前导出格式对应的文件后缀（jpg_icc 仍写 .jpg）
+    function outputExtension() {
+      return FORMAT_EXT[getEffectiveOutputFormat()] || 'jpg'
+    }
+
     // 自动生成输出路径
     function autoOutputPath(inputPath) {
-      const fmt = getEffectiveOutputFormat()
-      const outExt = FORMAT_EXT[fmt] || 'jpg'
-      return inputPath.replace(/\.[^.]+$/, '') + '_hdr.' + outExt
+      return inputPath.replace(/\.[^.]+$/, '') + '_hdr.' + outputExtension()
+    }
+
+    // 规整输出路径：缺后缀就补、后缀与当前导出格式不一致就替换。
+    // 只处理最后一段文件名，目录名里的点不受影响（保存框里删掉后缀时 Windows 不会自动补）。
+    function normalizeOutputPath(filePath) {
+      const p = (filePath || '').trim()
+      if (!p) return 'hdr_output.' + outputExtension()
+      return p.replace(/\.[^.\\/]+$/, '') + '.' + outputExtension()
     }
 
     // 输出色域标签（ICC 路径）
@@ -828,11 +839,14 @@
     }
 
     async function browseOutput() {
-      const defaultPath = currentInputPath ? currentInputPath.replace(/\.[^.]+$/, '') : 'hdr_output'
+      // 默认文件名始终带当前导出格式的后缀，保存框的「保存类型」也才有对应过滤器
+      const base = currentOutputPath || (currentInputPath ? autoOutputPath(currentInputPath) : '')
+      const defaultPath = normalizeOutputPath(base)
       const result = await api.selectOutputPath(defaultPath)
       if (!result) return
-      outputPathEl.value = result
-      currentOutputPath = result
+      const outPath = normalizeOutputPath(result)
+      outputPathEl.value = outPath
+      currentOutputPath = outPath
       outputPathEl.dataset.userSet = 'true'
     }
 
@@ -856,8 +870,9 @@
       let outPath = outputPathEl.value.trim()
       if (!outPath) {
         outPath = autoOutputPath(currentInputPath)
-        outputPathEl.value = outPath
       }
+      outPath = normalizeOutputPath(outPath)
+      outputPathEl.value = outPath
       currentOutputPath = outPath
 
       const outputFormat = getEffectiveOutputFormat()

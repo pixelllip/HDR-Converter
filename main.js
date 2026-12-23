@@ -458,11 +458,23 @@ ipcMain.handle('select-output-folder', async () => {
 })
 
 ipcMain.handle('select-output-path', async (_event, defaultPath) => {
+  // 保存框必须带上后缀与保存类型过滤器：否则 Windows 显示「所有文件 (*.*)」，
+  // 用户直接保存后产物就没有扩展名（预览/播放器会当成无类型文件）。
+  const fp = defaultPath || 'hdr_output.png'
+  const ext = path.extname(fp).slice(1).toLowerCase()
+  const filter = ext === 'png'
+    ? { name: 'HDR PNG 图片', extensions: ['png'] }
+    : (ext === 'jpg' || ext === 'jpeg')
+      ? { name: 'HDR JPEG 图片', extensions: ['jpg', 'jpeg'] }
+      : { name: '图片', extensions: ['png', 'jpg', 'jpeg'] }
   const { canceled, filePath } = await dialog.showSaveDialog({
     title: '选择导出文件',
-    defaultPath: defaultPath || 'hdr_output.png'
+    defaultPath: fp,
+    filters: [filter]
   })
-  if (canceled) return null
+  if (canceled || !filePath) return null
+  // 用户在文件名里删掉后缀时补齐（有过滤器时 Windows 通常会自动补，这里兜底）
+  if (!/\.[^.\\/]+$/.test(filePath)) return filePath.replace(/\.$/, '') + '.' + filter.extensions[0]
   return filePath
 })
 
